@@ -16,7 +16,8 @@ import {
   Database,
   Calendar
 } from 'lucide-react';
-import { SavedReport, RampReportFormData, ReportType, FlightMode, UserProfile, StationCode } from '../types';
+import { SavedReport, RampReportFormData, ReportType, FlightMode, UserProfile, StationCode, DailyAnalyticalSnapshot } from '../types';
+import { subscribeToDailyAnalyticalSnapshots } from '../lib/firebase';
 import { AdminReportUploadModal } from './AdminReportUploadModal';
 import {
   isReportLocked,
@@ -88,6 +89,24 @@ export const SavedReports: React.FC<SavedReportsProps> = ({
   const [isUploadModalOpen, setIsUploadModalOpen] = useState<boolean>(false);
   const [lockedModalReport, setLockedModalReport] = useState<SavedReport | null>(null);
   const [visibleCount, setVisibleCount] = useState<number>(30);
+  const [snapshotReports, setSnapshotReports] = useState<DailyAnalyticalSnapshot[]>(() => {
+    try {
+      const cached = localStorage.getItem('usb_daily_snapshots');
+      const parsed = cached ? JSON.parse(cached) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+
+  // Only fetch snapshots from Firestore if officer explicitly taps YESTERDAY (keeps default boot reads at 0 for snapshots)
+  useEffect(() => {
+    if (timeFilter !== 'YESTERDAY') return;
+    const unsub = subscribeToDailyAnalyticalSnapshots((list) => {
+      setSnapshotReports(list || []);
+    });
+    return () => unsub();
+  }, [timeFilter]);
 
   const handleEditClick = (report: SavedReport) => {
     if (isReportLocked(report, isSuperAdmin)) {
@@ -134,8 +153,21 @@ export const SavedReports: React.FC<SavedReportsProps> = ({
 
   // Filter logic: Station filter (Only officer station, or super admin filter) + Deduplicate by flight & date + 20H Active Shift
   const { filteredReports, active20HCount, todayCount, yesterdayCount } = useMemo(() => {
+    // Merge savedReports with archived snapshot reports so YESTERDAY view stays complete even with 55-doc live limit
+    const combinedById = new Map<string, SavedReport>();
+    savedReports.forEach((rep) => combinedById.set(rep.id, rep));
+    snapshotReports.forEach((snap) => {
+      if (Array.isArray(snap.reportsSnapshot)) {
+        snap.reportsSnapshot.forEach((rep) => {
+          if (!combinedById.has(rep.id)) {
+            combinedById.set(rep.id, rep);
+          }
+        });
+      }
+    });
+
     // 1. Station-based filtering
-    const stationMatched = savedReports.filter((rep) => {
+    const stationMatched = Array.from(combinedById.values()).filter((rep) => {
       const repStation = getReportStation(rep);
       if (isSuperAdmin) {
         if (stationFilter === 'ALL') return true;
@@ -205,7 +237,7 @@ export const SavedReports: React.FC<SavedReportsProps> = ({
       todayCount: todayReports.length,
       yesterdayCount: yesterdayReports.length
     };
-  }, [savedReports, filterType, timeFilter, nowMs, isSuperAdmin, stationFilter, userStation]);
+  }, [savedReports, snapshotReports, filterType, timeFilter, nowMs, isSuperAdmin, stationFilter, userStation]);
 
   // Reset pagination to first 30 reports on filter change
   useEffect(() => {

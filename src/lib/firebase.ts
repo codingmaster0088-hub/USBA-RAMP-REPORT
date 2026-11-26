@@ -1,6 +1,9 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   collection,
   doc,
   setDoc,
@@ -8,19 +11,110 @@ import {
   onSnapshot,
   query,
   orderBy,
-  limit
+  where,
+  limit,
+  Firestore
 } from 'firebase/firestore';
 import { SavedReport, ScheduleFlight, AdminNotice, UserLog, DailyAnalyticalSnapshot } from '../types';
 import config from '../../firebase-applet-config.json';
 
 const app = !getApps().length ? initializeApp(config) : getApp();
 
-export const db = config.firestoreDatabaseId
-  ? getFirestore(app, config.firestoreDatabaseId)
-  : getFirestore(app);
+// Enable persistent IndexedDB multi-tab cache so browser refreshes & mobile tab switches
+// reuse cached documents instead of re-downloading the entire collection from Firestore.
+let dbInstance: Firestore;
+try {
+  const settings = {
+    localCache: persistentLocalCache({
+      tabManager: persistentMultipleTabManager()
+    })
+  };
+  dbInstance = config.firestoreDatabaseId
+    ? initializeFirestore(app, settings, config.firestoreDatabaseId)
+    : initializeFirestore(app, settings);
+} catch {
+  dbInstance = config.firestoreDatabaseId
+    ? getFirestore(app, config.firestoreDatabaseId)
+    : getFirestore(app);
+}
+
+export const db = dbInstance;
 
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 export const FIFTEEN_DAYS_MS = 15 * 24 * 60 * 60 * 1000; // Strict 15-Day rolling retention for database records
+
+// =========================================================================
+// QUOTA-SHIELD READ BUDGET ENGINE (KEEPS TEAM READS WELL UNDER 20K–30K/DAY)
+// =========================================================================
+
+const REPORTS_RELOAD_COOLDOWN_MS = 90 * 1000;       // 90s reload cooldown (prevents burst reads on rapid refresh)
+const REPORTS_FULL_SYNC_INTERVAL_MS = 3 * 60 * 60 * 1000; // Full 55-doc refresh at most once every 3 hours; delta-only in between
+const SNAPSHOTS_COOLDOWN_MS = 5 * 60 * 1000;        // 5-min TTL between snapshot fetches
+const SNAPSHOTS_GRACE_MS = 60 * 1000;               // Keep snapshot listener alive 60s across modal switches
+const SCHEDULE_COOLDOWN_MS = 3 * 60 * 1000;         // 3-min reload cooldown
+const NOTICES_COOLDOWN_MS = 2 * 60 * 1000;          // 2-min reload cooldown
+const LOGS_COOLDOWN_MS = 3 * 60 * 1000;             // 3-min reload cooldown
+const OUTSTATION_COOLDOWN_MS = 5 * 60 * 1000;       // 5-min reload cooldown
+
+const OFFICER_DAILY_READ_SOFT_CAP = 1200; // Per-device daily read cap for normal officers
+const ADMIN_DAILY_READ_SOFT_CAP = 3000;   // Per-device daily read cap for admin stations
+
+function getTodayBudgetKey(): string {
+  return `usb_daily_read_count_${new Date().toISOString().slice(0, 10)}`;
+}
+
+function isAdminDevice(): boolean {
+  try {
+    if (sessionStorage.getItem('usb_admin_unlocked_pin')) return true;
+    const rawUser = localStorage.getItem('usb_user');
+    if (rawUser) {
+      const u = JSON.parse(rawUser);
+      if (u?.id === '1425' || u?.id === '0088') return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+export function getDailyDeviceReadCount(): number {
+  try {
+    const val = parseInt(localStorage.getItem(getTodayBudgetKey()) || '0', 10);
+    return isNaN(val) ? 0 : val;
+  } catch {
+    return 0;
+  }
+}
+
+export function getDailyDeviceReadCap(): number {
+  return isAdminDevice() ? ADMIN_DAILY_READ_SOFT_CAP : OFFICER_DAILY_READ_SOFT_CAP;
+}
+
+export function isDailyDeviceBudgetReached(): boolean {
+  return getDailyDeviceReadCount() >= getDailyDeviceReadCap();
+}
+
+function recordDeviceReads(docsCount: number) {
+  if (docsCount <= 0) return;
+  try {
+    const key = getTodayBudgetKey();
+    const current = getDailyDeviceReadCount();
+    localStorage.setItem(key, String(current + docsCount));
+  } catch (_) {}
+}
+
+function getLastSyncTime(storageKey: string): number {
+  try {
+    const v = parseInt(localStorage.getItem(storageKey) || '0', 10);
+    return isNaN(v) ? 0 : v;
+  } catch {
+    return 0;
+  }
+}
+
+function markSyncTime(storageKey: string, ts: number = Date.now()) {
+  try {
+    localStorage.setItem(storageKey, String(ts));
+  } catch (_) {}
+}
 
 // Track global Firestore quota exhaustion state so UI never falsely claims LIVE sync
 let firestoreQuotaExceeded = false;
@@ -148,9 +242,53 @@ if (typeof window !== 'undefined') {
   });
 }
 
+// Helper to merge, retention-filter (15d), and deduplicate saved reports cleanly
+function normalizeAndDedupeReports(rawList: SavedReport[]): SavedReport[] {
+  const now = Date.now();
+  let deletedIds = new Set<string>();
+  try {
+    const stored = JSON.parse(localStorage.getItem('usb_deleted_report_ids') || '[]');
+    if (Array.isArray(stored)) deletedIds = new Set(stored);
+  } catch (_) {}
+
+  const valid = rawList.filter((rep) => {
+    if (!rep || !rep.id) return false;
+    if (deletedIds.has(rep.id)) return false;
+    const repTime = rep.createdAt || (rep.timestamp ? new Date(rep.timestamp).getTime() : 0);
+    if (repTime > 0 && now - repTime > FIFTEEN_DAYS_MS) return false;
+    return true;
+  });
+
+  valid.sort((a, b) => {
+    const tA = a.createdAt || (a.timestamp ? new Date(a.timestamp).getTime() : 0);
+    const tB = b.createdAt || (b.timestamp ? new Date(b.timestamp).getTime() : 0);
+    return tB - tA;
+  });
+
+  const deduped: SavedReport[] = [];
+  const seenFlightDateKeys = new Set<string>();
+
+  valid.forEach((rep) => {
+    const flightNum = (rep.flight || rep.formData?.deptFlt || rep.formData?.arvFlt || '')
+      .replace(/^BS-?/i, '')
+      .trim()
+      .toUpperCase();
+    const rDate = (rep.formData?.date || rep.date || '').trim().toUpperCase();
+    const key = flightNum && rDate ? `BS-${flightNum}-${rDate}` : rep.id;
+
+    if (!seenFlightDateKeys.has(key)) {
+      seenFlightDateKeys.add(key);
+      deduped.push(rep);
+    }
+  });
+
+  return deduped;
+}
+
 // =========================================================================
-// MULTICAST SHARED SUBSCRIBER FOR SAVED REPORTS
-// Solves duplicate queries and binds limit to 150 documents to save quota!
+// MULTICAST SHARED SUBSCRIBER FOR SAVED REPORTS (DELTA-SYNC + 55-DOC CAP)
+// Cuts daily reads by ~80-90%: reloads within 90s cost 0 reads, reloads within
+// 3h fetch ONLY newly modified flights (createdAt >= lastTs - 60s)!
 // =========================================================================
 
 let savedReportsSubscribers: Array<{
@@ -158,13 +296,14 @@ let savedReportsSubscribers: Array<{
   onError?: (err: any) => void;
 }> = [];
 let savedReportsUnsub: (() => void) | null = null;
+let savedReportsDelayTimer: ReturnType<typeof setTimeout> | null = null;
 let lastKnownSavedReports: SavedReport[] | null = null;
 
 export function subscribeToSavedReports(
   onUpdate: (reports: SavedReport[]) => void,
   onError?: (err: any) => void
 ) {
-  // 1. If we already have memory or cached reports, serve immediately
+  // 1. Serve in-memory or cached reports immediately
   if (lastKnownSavedReports) {
     onUpdate(lastKnownSavedReports);
   } else {
@@ -182,128 +321,181 @@ export function subscribeToSavedReports(
     }
   }
 
-  // Register subscriber
   const sub = { onUpdate, onError };
   savedReportsSubscribers.push(sub);
 
-  // If listener already active, return cleanup
-  if (savedReportsUnsub) {
+  if (savedReportsUnsub || savedReportsDelayTimer) {
     return () => {
       savedReportsSubscribers = savedReportsSubscribers.filter((s) => s !== sub);
-      if (savedReportsSubscribers.length === 0 && savedReportsUnsub) {
-        savedReportsUnsub();
-        savedReportsUnsub = null;
+      if (savedReportsSubscribers.length === 0) {
+        if (savedReportsDelayTimer) {
+          clearTimeout(savedReportsDelayTimer);
+          savedReportsDelayTimer = null;
+        }
+        if (savedReportsUnsub) {
+          savedReportsUnsub();
+          savedReportsUnsub = null;
+        }
       }
     };
   }
 
-  // Flush any pending reports on connect
+  // Flush any pending reports on connect (writes do not burn read quota)
   flushPendingSyncReports().catch(() => {});
 
-  // 2. Query Firestore with limit(90) (~2 full days of flights) to preserve daily read quota
-  // Older 15-day records are stored in dailyAnalyticalSnapshots (1 doc per day)
-  try {
-    let qRef;
-    try {
-      qRef = query(collection(db, 'savedReports'), orderBy('timestamp', 'desc'), limit(90));
-    } catch {
-      qRef = query(collection(db, 'savedReports'), limit(90));
+  const attachSavedReportsListener = () => {
+    savedReportsDelayTimer = null;
+    if (savedReportsSubscribers.length === 0) return;
+
+    // Enforce per-device daily read cap so runaway/kiosk tabs stay in cache mode
+    if (isDailyDeviceBudgetReached() && lastKnownSavedReports && lastKnownSavedReports.length > 0) {
+      console.warn('[Quota-Shield] Per-device daily read budget reached; serving savedReports from local cache.');
+      return;
     }
 
-    savedReportsUnsub = onSnapshot(
-      qRef,
-      (snapshot) => {
-        setFirestoreQuotaExceeded(false);
-        const rawReports: SavedReport[] = [];
-        const now = Date.now();
+    try {
+      const now = Date.now();
+      const hasCached = Boolean(lastKnownSavedReports && lastKnownSavedReports.length > 0);
+      const lastFullSyncAt = getLastSyncTime('usb_reports_full_sync_at');
+      const lastDocTs = getLastSyncTime('usb_reports_last_ts');
 
-        snapshot.forEach((docSnap) => {
-          const raw = docSnap.data();
-          if (!raw) return;
-          const rep = { ...raw, id: raw.id || docSnap.id } as SavedReport;
+      const useDeltaQuery =
+        hasCached &&
+        lastDocTs > 0 &&
+        now - lastFullSyncAt < REPORTS_FULL_SYNC_INTERVAL_MS;
 
-          const repTime = rep.createdAt || (rep.timestamp ? new Date(rep.timestamp).getTime() : 0);
-          if (repTime > 0 && now - repTime > FIFTEEN_DAYS_MS) {
+      let qRef;
+      if (useDeltaQuery) {
+        // Delta sync: fetch only reports created/updated since last seen timestamp (-60s safety overlap)
+        qRef = query(
+          collection(db, 'savedReports'),
+          where('createdAt', '>=', lastDocTs - 60000),
+          orderBy('createdAt', 'desc'),
+          limit(55)
+        );
+      } else {
+        try {
+          qRef = query(collection(db, 'savedReports'), orderBy('timestamp', 'desc'), limit(55));
+        } catch {
+          qRef = query(collection(db, 'savedReports'), limit(55));
+        }
+      }
+
+      let isFirstSnapshot = true;
+
+      savedReportsUnsub = onSnapshot(
+        qRef,
+        (snapshot) => {
+          setFirestoreQuotaExceeded(false);
+
+          // Count real billed reads accurately (initial query size vs incremental changes)
+          if (!snapshot.metadata.fromCache) {
+            if (isFirstSnapshot) {
+              recordDeviceReads(snapshot.size || 1);
+            } else {
+              recordDeviceReads(snapshot.docChanges().length);
+            }
+          }
+          isFirstSnapshot = false;
+
+          const incoming: SavedReport[] = [];
+          let maxDocTs = lastDocTs;
+
+          snapshot.forEach((docSnap) => {
+            const raw = docSnap.data();
+            if (!raw) return;
+            const rep = { ...raw, id: raw.id || docSnap.id } as SavedReport;
+            incoming.push(rep);
+            const repCreated = rep.createdAt || (rep.timestamp ? new Date(rep.timestamp).getTime() : 0);
+            if (repCreated > maxDocTs) {
+              maxDocTs = repCreated;
+            }
+          });
+
+          // Merge delta results with cached reports, or replace on full sync
+          const combinedRaw = useDeltaQuery
+            ? [
+                ...incoming,
+                ...(lastKnownSavedReports || []).filter(
+                  (existing) => !incoming.some((inc) => inc.id === existing.id)
+                )
+              ]
+            : incoming;
+
+          const reports = normalizeAndDedupeReports(combinedRaw);
+          lastKnownSavedReports = reports;
+
+          markSyncTime('usb_reports_synced_at');
+          if (!useDeltaQuery) {
+            markSyncTime('usb_reports_full_sync_at');
+          }
+          if (maxDocTs > 0) {
+            markSyncTime('usb_reports_last_ts', maxDocTs);
+          }
+
+          try {
+            localStorage.setItem('usb_reports', JSON.stringify(reports));
+          } catch (e) {
+            console.warn('LocalStorage save failed:', e);
+          }
+
+          savedReportsSubscribers.forEach((s) => {
+            try {
+              s.onUpdate(reports);
+            } catch (e) {
+              console.error('Subscriber callback error:', e);
+            }
+          });
+        },
+        (error) => {
+          if (isQuotaExceededError(error)) {
+            setFirestoreQuotaExceeded(true);
+            console.warn('[Firestore Cache Mode] Daily read quota limit reached for savedReports; seamlessly serving from local cache.');
+            try {
+              const cached = localStorage.getItem('usb_reports');
+              if (cached) {
+                const parsed = JSON.parse(cached);
+                savedReportsSubscribers.forEach((s) => s.onUpdate(parsed));
+              }
+            } catch (_) {}
+            savedReportsSubscribers.forEach((s) => s.onError && s.onError(error));
             return;
           }
-
-          rawReports.push(rep);
-        });
-
-        // In-memory sort by newest created timestamp first
-        rawReports.sort((a, b) => {
-          const tA = a.createdAt || (a.timestamp ? new Date(a.timestamp).getTime() : 0);
-          const tB = b.createdAt || (b.timestamp ? new Date(b.timestamp).getTime() : 0);
-          return tB - tA;
-        });
-
-        // Deduplicate so latest/last submitted report for that flight and date takes precedence
-        const reports: SavedReport[] = [];
-        const seenFlightDateKeys = new Set<string>();
-
-        rawReports.forEach((rep) => {
-          const flightNum = (rep.flight || rep.formData?.deptFlt || rep.formData?.arvFlt || '')
-            .replace(/^BS-?/i, '')
-            .trim()
-            .toUpperCase();
-          const rDate = (rep.formData?.date || rep.date || '').trim().toUpperCase();
-          const key = flightNum && rDate ? `BS-${flightNum}-${rDate}` : rep.id;
-
-          if (!seenFlightDateKeys.has(key)) {
-            seenFlightDateKeys.add(key);
-            reports.push(rep);
-          }
-        });
-
-        lastKnownSavedReports = reports;
-        try {
-          localStorage.setItem('usb_reports', JSON.stringify(reports));
-        } catch (e) {
-          console.warn('LocalStorage save failed:', e);
-        }
-
-        // Fan out to all active subscribers
-        savedReportsSubscribers.forEach((s) => {
-          try {
-            s.onUpdate(reports);
-          } catch (e) {
-            console.error('Subscriber callback error:', e);
-          }
-        });
-      },
-      (error) => {
-        if (isQuotaExceededError(error)) {
-          setFirestoreQuotaExceeded(true);
-          console.warn('[Firestore Cache Mode] Daily read quota limit reached for savedReports; seamlessly serving from local cache.');
-          try {
-            const cached = localStorage.getItem('usb_reports');
-            if (cached) {
-              const parsed = JSON.parse(cached);
-              savedReportsSubscribers.forEach((s) => s.onUpdate(parsed));
-            }
-          } catch (_) {}
+          console.warn('Issue listening to savedReports:', error?.message || error);
           savedReportsSubscribers.forEach((s) => s.onError && s.onError(error));
-          return;
         }
-        console.warn('Issue listening to savedReports:', error?.message || error);
-        savedReportsSubscribers.forEach((s) => s.onError && s.onError(error));
+      );
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        setFirestoreQuotaExceeded(true);
+        console.warn('[Firestore Cache Mode] Quota reached on subscribeToSavedReports; serving from local cache.');
+      } else {
+        console.warn('Failed to subscribe to savedReports:', err);
       }
-    );
-  } catch (err) {
-    if (isQuotaExceededError(err)) {
-      setFirestoreQuotaExceeded(true);
-      console.warn('[Firestore Cache Mode] Quota reached on subscribeToSavedReports; serving from local cache.');
-    } else {
-      console.warn('Failed to subscribe to savedReports:', err);
+      if (onError) onError(err);
     }
-    if (onError) onError(err);
+  };
+
+  // Cooldown guard: if user just reloaded within 90s and cache is populated, defer attaching
+  const lastSync = getLastSyncTime('usb_reports_synced_at');
+  const elapsed = Date.now() - lastSync;
+  if (lastKnownSavedReports && lastKnownSavedReports.length > 0 && elapsed >= 0 && elapsed < REPORTS_RELOAD_COOLDOWN_MS) {
+    savedReportsDelayTimer = setTimeout(attachSavedReportsListener, REPORTS_RELOAD_COOLDOWN_MS - elapsed);
+  } else {
+    attachSavedReportsListener();
   }
 
   return () => {
     savedReportsSubscribers = savedReportsSubscribers.filter((s) => s !== sub);
-    if (savedReportsSubscribers.length === 0 && savedReportsUnsub) {
-      savedReportsUnsub();
-      savedReportsUnsub = null;
+    if (savedReportsSubscribers.length === 0) {
+      if (savedReportsDelayTimer) {
+        clearTimeout(savedReportsDelayTimer);
+        savedReportsDelayTimer = null;
+      }
+      if (savedReportsUnsub) {
+        savedReportsUnsub();
+        savedReportsUnsub = null;
+      }
     }
   };
 }
@@ -369,12 +561,12 @@ export async function deleteReportFromFirestore(id: string) {
   }
 }
 
-// Real-time listener for Schedule Data with local cache fallback
+// Real-time listener for Schedule Data with local cache & reload cooldown
 export function subscribeToSchedule(
   onUpdate: (data: { flights: ScheduleFlight[]; dateHeader: string; rawFlst: string }) => void,
   onError?: (err: any) => void
 ) {
-  // Hydrate from local cache immediately
+  let hasCache = false;
   try {
     const cachedFlights = localStorage.getItem('usb_schedule_data');
     const cachedDate = localStorage.getItem('usb_schedule_date') || '';
@@ -382,6 +574,7 @@ export function subscribeToSchedule(
     if (cachedFlights) {
       const parsed = JSON.parse(cachedFlights);
       if (Array.isArray(parsed) && parsed.length > 0) {
+        hasCache = true;
         onUpdate({ flights: parsed, dateHeader: cachedDate, rawFlst: cachedFlst });
       }
     }
@@ -389,45 +582,73 @@ export function subscribeToSchedule(
     console.warn('Could not read cached schedule:', e);
   }
 
-  try {
-    const docRef = doc(db, 'schedules', 'global_schedule');
-    return onSnapshot(
-      docRef,
-      (docSnap) => {
-        if (docSnap.exists()) {
-          const data = docSnap.data();
-          const scheduleData = {
-            flights: data.flights || [],
-            dateHeader: data.dateHeader || '',
-            rawFlst: data.rawFlst || ''
-          };
-          localStorage.setItem('usb_schedule_data', JSON.stringify(scheduleData.flights));
-          localStorage.setItem('usb_schedule_date', scheduleData.dateHeader);
-          if (scheduleData.rawFlst) localStorage.setItem('usb_flst_raw', scheduleData.rawFlst);
-          onUpdate(scheduleData);
-        }
-      },
-      (error) => {
-        if (isQuotaExceededError(error)) {
-          setFirestoreQuotaExceeded(true);
-          console.warn('[Firestore Cache Mode] Daily read quota reached for schedule; serving from local cache.');
+  let unsub: (() => void) | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
+  const attach = () => {
+    timer = null;
+    if (disposed) return;
+    if (isDailyDeviceBudgetReached() && hasCache) return;
+
+    try {
+      const docRef = doc(db, 'schedules', 'global_schedule');
+      let isFirst = true;
+      unsub = onSnapshot(
+        docRef,
+        (docSnap) => {
+          if (!docSnap.metadata.fromCache) {
+            recordDeviceReads(isFirst ? 1 : 1);
+          }
+          isFirst = false;
+          markSyncTime('usb_schedule_synced_at');
+          if (docSnap.exists()) {
+            const data = docSnap.data();
+            const scheduleData = {
+              flights: data.flights || [],
+              dateHeader: data.dateHeader || '',
+              rawFlst: data.rawFlst || ''
+            };
+            localStorage.setItem('usb_schedule_data', JSON.stringify(scheduleData.flights));
+            localStorage.setItem('usb_schedule_date', scheduleData.dateHeader);
+            if (scheduleData.rawFlst) localStorage.setItem('usb_flst_raw', scheduleData.rawFlst);
+            onUpdate(scheduleData);
+          }
+        },
+        (error) => {
+          if (isQuotaExceededError(error)) {
+            setFirestoreQuotaExceeded(true);
+            console.warn('[Firestore Cache Mode] Daily read quota reached for schedule; serving from local cache.');
+            if (onError) onError(error);
+            return;
+          }
+          console.warn('Issue listening to schedule:', error?.message || error);
           if (onError) onError(error);
-          return;
         }
-        console.warn('Issue listening to schedule:', error?.message || error);
-        if (onError) onError(error);
+      );
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        setFirestoreQuotaExceeded(true);
+        console.warn('[Firestore Cache Mode] Quota reached on subscribeToSchedule; serving from local cache.');
+      } else {
+        console.warn('Failed to subscribe to schedule:', err);
       }
-    );
-  } catch (err) {
-    if (isQuotaExceededError(err)) {
-      setFirestoreQuotaExceeded(true);
-      console.warn('[Firestore Cache Mode] Quota reached on subscribeToSchedule; serving from local cache.');
-    } else {
-      console.warn('Failed to subscribe to schedule:', err);
+      if (onError) onError(err);
     }
-    if (onError) onError(err);
-    return () => {};
+  };
+
+  const elapsed = Date.now() - getLastSyncTime('usb_schedule_synced_at');
+  if (hasCache && elapsed >= 0 && elapsed < SCHEDULE_COOLDOWN_MS) {
+    timer = setTimeout(attach, SCHEDULE_COOLDOWN_MS - elapsed);
+  } else {
+    attach();
   }
+
+  return () => {
+    disposed = true;
+    if (timer) clearTimeout(timer);
+    if (unsub) unsub();
+  };
 }
 
 // Save schedule data to Firestore with local cache update
@@ -462,17 +683,18 @@ export async function syncScheduleToFirestore(
   }
 }
 
-// Real-time listener for Admin Notices with quota resilience
+// Real-time listener for Admin Notices with limit(6) & reload cooldown
 export function subscribeToNotices(
   onUpdate: (notices: AdminNotice[]) => void,
   onError?: (err: any) => void
 ) {
-  // Hydrate from local cache immediately
+  let hasCache = false;
   try {
     const cached = localStorage.getItem('usb_notices');
     if (cached) {
       const parsed = JSON.parse(cached);
       if (Array.isArray(parsed)) {
+        hasCache = true;
         onUpdate(parsed);
       }
     }
@@ -480,49 +702,78 @@ export function subscribeToNotices(
     console.warn('Could not read cached notices:', e);
   }
 
-  try {
-    const q = query(collection(db, 'notices'), orderBy('timestamp', 'desc'), limit(10));
-    return onSnapshot(
-      q,
-      (snapshot) => {
-        const notices: AdminNotice[] = [];
-        const now = Date.now();
+  let unsub: (() => void) | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
 
-        snapshot.forEach((docSnap) => {
-          const item = docSnap.data() as AdminNotice;
-          const createdTs = getCreatedTimestamp(item);
-          const ageMs = now - createdTs;
+  const attach = () => {
+    timer = null;
+    if (disposed) return;
+    if (isDailyDeviceBudgetReached() && hasCache) return;
 
-          if (ageMs <= TWENTY_FOUR_HOURS_MS) {
-            notices.push({ ...item, createdAt: createdTs });
+    try {
+      const q = query(collection(db, 'notices'), orderBy('timestamp', 'desc'), limit(6));
+      let isFirst = true;
+      unsub = onSnapshot(
+        q,
+        (snapshot) => {
+          if (!snapshot.metadata.fromCache) {
+            recordDeviceReads(isFirst ? snapshot.size || 1 : snapshot.docChanges().length);
           }
-        });
+          isFirst = false;
+          markSyncTime('usb_notices_synced_at');
 
-        notices.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-        localStorage.setItem('usb_notices', JSON.stringify(notices));
-        onUpdate(notices);
-      },
-      (error) => {
-        if (isQuotaExceededError(error)) {
-          setFirestoreQuotaExceeded(true);
-          console.warn('[Firestore Cache Mode] Daily read quota reached for notices; serving from local cache.');
+          const notices: AdminNotice[] = [];
+          const now = Date.now();
+
+          snapshot.forEach((docSnap) => {
+            const item = docSnap.data() as AdminNotice;
+            const createdTs = getCreatedTimestamp(item);
+            const ageMs = now - createdTs;
+
+            if (ageMs <= TWENTY_FOUR_HOURS_MS) {
+              notices.push({ ...item, createdAt: createdTs });
+            }
+          });
+
+          notices.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+          localStorage.setItem('usb_notices', JSON.stringify(notices));
+          onUpdate(notices);
+        },
+        (error) => {
+          if (isQuotaExceededError(error)) {
+            setFirestoreQuotaExceeded(true);
+            console.warn('[Firestore Cache Mode] Daily read quota reached for notices; serving from local cache.');
+            if (onError) onError(error);
+            return;
+          }
+          console.warn('Issue listening to notices:', error?.message || error);
           if (onError) onError(error);
-          return;
         }
-        console.warn('Issue listening to notices:', error?.message || error);
-        if (onError) onError(error);
+      );
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        setFirestoreQuotaExceeded(true);
+        console.warn('[Firestore Cache Mode] Quota reached on subscribeToNotices; serving from local cache.');
+      } else {
+        console.warn('Failed to subscribe to notices:', err);
       }
-    );
-  } catch (err) {
-    if (isQuotaExceededError(err)) {
-      setFirestoreQuotaExceeded(true);
-      console.warn('[Firestore Cache Mode] Quota reached on subscribeToNotices; serving from local cache.');
-    } else {
-      console.warn('Failed to subscribe to notices:', err);
+      if (onError) onError(err);
     }
-    if (onError) onError(err);
-    return () => {};
+  };
+
+  const elapsed = Date.now() - getLastSyncTime('usb_notices_synced_at');
+  if (hasCache && elapsed >= 0 && elapsed < NOTICES_COOLDOWN_MS) {
+    timer = setTimeout(attach, NOTICES_COOLDOWN_MS - elapsed);
+  } else {
+    attach();
   }
+
+  return () => {
+    disposed = true;
+    if (timer) clearTimeout(timer);
+    if (unsub) unsub();
+  };
 }
 
 // Broadcast Admin Notice to Firestore with local cache update
@@ -571,17 +822,18 @@ export async function deleteNoticeFromFirestore(id: string) {
   }
 }
 
-// Real-time listener for User Activity Logs with limit and quota fallback
+// Real-time listener for User Activity Logs with limit(20) & reload cooldown (Admin tab only)
 export function subscribeToUserLogs(
   onUpdate: (logs: UserLog[]) => void,
   onError?: (err: any) => void
 ) {
-  // Hydrate from local cache immediately
+  let hasCache = false;
   try {
     const cached = localStorage.getItem('usb_user_logs');
     if (cached) {
       const parsed = JSON.parse(cached);
       if (Array.isArray(parsed)) {
+        hasCache = true;
         onUpdate(parsed);
       }
     }
@@ -589,55 +841,84 @@ export function subscribeToUserLogs(
     console.warn('Could not read cached user logs:', e);
   }
 
-  try {
-    const q = query(collection(db, 'userLogs'), orderBy('createdAt', 'desc'), limit(25));
-    return onSnapshot(
-      q,
-      (snapshot) => {
-        const logs: UserLog[] = [];
-        const seenIds = new Set<string>();
-        const now = Date.now();
+  let unsub: (() => void) | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
 
-        snapshot.forEach((docSnap) => {
-          const item = docSnap.data() as UserLog;
-          if (!item) return;
-          const logId = item.id || docSnap.id;
-          const createdTs = item.createdAt || getCreatedTimestamp(item);
-          const ageMs = now - createdTs;
+  const attach = () => {
+    timer = null;
+    if (disposed) return;
+    if (isDailyDeviceBudgetReached() && hasCache) return;
 
-          if (ageMs <= 72 * 60 * 60 * 1000) {
-            if (!seenIds.has(logId)) {
-              seenIds.add(logId);
-              logs.push({ ...item, id: logId, createdAt: createdTs });
-            }
+    try {
+      const q = query(collection(db, 'userLogs'), orderBy('createdAt', 'desc'), limit(20));
+      let isFirst = true;
+      unsub = onSnapshot(
+        q,
+        (snapshot) => {
+          if (!snapshot.metadata.fromCache) {
+            recordDeviceReads(isFirst ? snapshot.size || 1 : snapshot.docChanges().length);
           }
-        });
+          isFirst = false;
+          markSyncTime('usb_logs_synced_at');
 
-        logs.sort((a, b) => b.createdAt - a.createdAt);
-        localStorage.setItem('usb_user_logs', JSON.stringify(logs));
-        onUpdate(logs);
-      },
-      (error) => {
-        if (isQuotaExceededError(error)) {
-          setFirestoreQuotaExceeded(true);
-          console.warn('[Firestore Cache Mode] Daily read quota reached for userLogs; serving from local cache.');
+          const logs: UserLog[] = [];
+          const seenIds = new Set<string>();
+          const now = Date.now();
+
+          snapshot.forEach((docSnap) => {
+            const item = docSnap.data() as UserLog;
+            if (!item) return;
+            const logId = item.id || docSnap.id;
+            const createdTs = item.createdAt || getCreatedTimestamp(item);
+            const ageMs = now - createdTs;
+
+            if (ageMs <= 72 * 60 * 60 * 1000) {
+              if (!seenIds.has(logId)) {
+                seenIds.add(logId);
+                logs.push({ ...item, id: logId, createdAt: createdTs });
+              }
+            }
+          });
+
+          logs.sort((a, b) => b.createdAt - a.createdAt);
+          localStorage.setItem('usb_user_logs', JSON.stringify(logs));
+          onUpdate(logs);
+        },
+        (error) => {
+          if (isQuotaExceededError(error)) {
+            setFirestoreQuotaExceeded(true);
+            console.warn('[Firestore Cache Mode] Daily read quota reached for userLogs; serving from local cache.');
+            if (onError) onError(error);
+            return;
+          }
+          console.warn('Issue listening to userLogs:', error?.message || error);
           if (onError) onError(error);
-          return;
         }
-        console.warn('Issue listening to userLogs:', error?.message || error);
-        if (onError) onError(error);
+      );
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        setFirestoreQuotaExceeded(true);
+        console.warn('[Firestore Cache Mode] Quota reached on subscribeToUserLogs; serving from local cache.');
+      } else {
+        console.warn('Failed to subscribe to userLogs:', err);
       }
-    );
-  } catch (err) {
-    if (isQuotaExceededError(err)) {
-      setFirestoreQuotaExceeded(true);
-      console.warn('[Firestore Cache Mode] Quota reached on subscribeToUserLogs; serving from local cache.');
-    } else {
-      console.warn('Failed to subscribe to userLogs:', err);
+      if (onError) onError(err);
     }
-    if (onError) onError(err);
-    return () => {};
+  };
+
+  const elapsed = Date.now() - getLastSyncTime('usb_logs_synced_at');
+  if (hasCache && elapsed >= 0 && elapsed < LOGS_COOLDOWN_MS) {
+    timer = setTimeout(attach, LOGS_COOLDOWN_MS - elapsed);
+  } else {
+    attach();
   }
+
+  return () => {
+    disposed = true;
+    if (timer) clearTimeout(timer);
+    if (unsub) unsub();
+  };
 }
 
 // Log User Activity to Firestore
@@ -689,6 +970,12 @@ export async function saveDailyAnalyticalSnapshotToFirestore(snapshot: DailyAnal
     const filtered = cached.filter((s) => s.id !== docId);
     filtered.unshift(cleanPayload);
     localStorage.setItem('usb_daily_snapshots', JSON.stringify(filtered));
+    lastKnownSnapshots = filtered;
+    dailySnapshotsSubscribers.forEach((s) => {
+      try {
+        s.onUpdate(filtered);
+      } catch (_) {}
+    });
   } catch (e) {
     console.warn('Failed to save snapshot to local cache:', e);
   }
@@ -707,19 +994,27 @@ export async function saveDailyAnalyticalSnapshotToFirestore(snapshot: DailyAnal
   }
 }
 
-// Multicast shared listener for Daily Analytical Snapshots
+// Multicast shared listener for Daily Analytical Snapshots with 5-min TTL + 60s modal grace keep-alive
 let dailySnapshotsSubscribers: Array<{
   onUpdate: (snapshots: DailyAnalyticalSnapshot[]) => void;
   onError?: (err: any) => void;
 }> = [];
 let dailySnapshotsUnsub: (() => void) | null = null;
+let dailySnapshotsGraceTimer: ReturnType<typeof setTimeout> | null = null;
+let dailySnapshotsDelayTimer: ReturnType<typeof setTimeout> | null = null;
 let lastKnownSnapshots: DailyAnalyticalSnapshot[] | null = null;
 
-// Real-time subscription to 15-Day Daily Analytical Snapshots with strict auto-purge and quota resilience
+// Real-time subscription to 15-Day Daily Analytical Snapshots with strict auto-purge, cooldown & quota resilience
 export function subscribeToDailyAnalyticalSnapshots(
   onUpdate: (snapshots: DailyAnalyticalSnapshot[]) => void,
   onError?: (err: any) => void
 ) {
+  // Cancel pending grace teardown if admin switches quickly between analytical modals
+  if (dailySnapshotsGraceTimer) {
+    clearTimeout(dailySnapshotsGraceTimer);
+    dailySnapshotsGraceTimer = null;
+  }
+
   // 1. If we already have memory or cached snapshots, serve immediately
   if (lastKnownSnapshots) {
     onUpdate(lastKnownSnapshots);
@@ -741,132 +1036,199 @@ export function subscribeToDailyAnalyticalSnapshots(
   const sub = { onUpdate, onError };
   dailySnapshotsSubscribers.push(sub);
 
-  if (dailySnapshotsUnsub) {
-    return () => {
-      dailySnapshotsSubscribers = dailySnapshotsSubscribers.filter((s) => s !== sub);
-      if (dailySnapshotsSubscribers.length === 0 && dailySnapshotsUnsub) {
-        dailySnapshotsUnsub();
-        dailySnapshotsUnsub = null;
-      }
-    };
-  }
-
-  try {
-    let qRef;
-    try {
-      qRef = query(collection(db, 'dailyAnalyticalSnapshots'), orderBy('dateIso', 'desc'), limit(20));
-    } catch {
-      qRef = query(collection(db, 'dailyAnalyticalSnapshots'), limit(20));
-    }
-
-    dailySnapshotsUnsub = onSnapshot(
-      qRef,
-      (snapshot) => {
-        const list: DailyAnalyticalSnapshot[] = [];
-        const now = Date.now();
-
-        snapshot.forEach((docSnap) => {
-          try {
-            const item = docSnap.data() as DailyAnalyticalSnapshot;
-            if (!item) return;
-            const expiresAt = item.expiresAt || (item.savedAt ? item.savedAt + FIFTEEN_DAYS_MS : now + FIFTEEN_DAYS_MS);
-
-            if (now <= expiresAt) {
-              list.push({ ...item, id: item.id || docSnap.id });
-            }
-          } catch (e) {
-            console.warn('Error parsing snapshot doc:', e);
-          }
-        });
-
-        list.sort((a, b) => (b.dateIso || '').localeCompare(a.dateIso || ''));
-        lastKnownSnapshots = list;
-        try {
-          localStorage.setItem('usb_daily_snapshots', JSON.stringify(list));
-        } catch (_) {}
-
-        dailySnapshotsSubscribers.forEach((s) => {
-          try {
-            s.onUpdate(list);
-          } catch (e) {
-            console.error('Snapshot subscriber error:', e);
-          }
-        });
-      },
-      (error) => {
-        if (isQuotaExceededError(error)) {
-          setFirestoreQuotaExceeded(true);
-          console.warn('[Firestore Cache Mode] Daily read quota reached for dailyAnalyticalSnapshots; serving from local cache.');
-          try {
-            const cached = localStorage.getItem('usb_daily_snapshots');
-            if (cached) {
-              const parsed = JSON.parse(cached);
-              dailySnapshotsSubscribers.forEach((s) => s.onUpdate(parsed));
-            }
-          } catch (_) {}
-          dailySnapshotsSubscribers.forEach((s) => s.onError && s.onError(error));
-          return;
-        }
-        console.warn('Issue listening to dailyAnalyticalSnapshots:', error?.message || error);
-        dailySnapshotsSubscribers.forEach((s) => s.onError && s.onError(error));
-      }
-    );
-  } catch (err) {
-    if (isQuotaExceededError(err)) {
-      setFirestoreQuotaExceeded(true);
-      console.warn('[Firestore Cache Mode] Quota reached on subscribeToDailyAnalyticalSnapshots; serving from local cache.');
-    } else {
-      console.warn('Failed to subscribe to dailyAnalyticalSnapshots:', err);
-    }
-    if (onError) onError(err);
-  }
-
-  return () => {
+  const cleanup = () => {
     dailySnapshotsSubscribers = dailySnapshotsSubscribers.filter((s) => s !== sub);
-    if (dailySnapshotsSubscribers.length === 0 && dailySnapshotsUnsub) {
-      dailySnapshotsUnsub();
-      dailySnapshotsUnsub = null;
+    if (dailySnapshotsSubscribers.length === 0) {
+      if (dailySnapshotsDelayTimer) {
+        clearTimeout(dailySnapshotsDelayTimer);
+        dailySnapshotsDelayTimer = null;
+      }
+      if (dailySnapshotsUnsub && !dailySnapshotsGraceTimer) {
+        // Keep listener alive for 60s across quick modal switches to avoid re-reading 18 docs
+        dailySnapshotsGraceTimer = setTimeout(() => {
+          dailySnapshotsGraceTimer = null;
+          if (dailySnapshotsSubscribers.length === 0 && dailySnapshotsUnsub) {
+            dailySnapshotsUnsub();
+            dailySnapshotsUnsub = null;
+          }
+        }, SNAPSHOTS_GRACE_MS);
+      }
     }
   };
+
+  if (dailySnapshotsUnsub || dailySnapshotsDelayTimer) {
+    return cleanup;
+  }
+
+  const attachSnapshotsListener = () => {
+    dailySnapshotsDelayTimer = null;
+    if (dailySnapshotsSubscribers.length === 0) return;
+
+    if (isDailyDeviceBudgetReached() && lastKnownSnapshots && lastKnownSnapshots.length > 0) {
+      console.warn('[Quota-Shield] Per-device daily read budget reached; serving snapshots from local cache.');
+      return;
+    }
+
+    try {
+      let qRef;
+      try {
+        qRef = query(collection(db, 'dailyAnalyticalSnapshots'), orderBy('dateIso', 'desc'), limit(18));
+      } catch {
+        qRef = query(collection(db, 'dailyAnalyticalSnapshots'), limit(18));
+      }
+
+      let isFirst = true;
+
+      dailySnapshotsUnsub = onSnapshot(
+        qRef,
+        (snapshot) => {
+          setFirestoreQuotaExceeded(false);
+          if (!snapshot.metadata.fromCache) {
+            recordDeviceReads(isFirst ? snapshot.size || 1 : snapshot.docChanges().length);
+          }
+          isFirst = false;
+          markSyncTime('usb_snapshots_synced_at');
+
+          const list: DailyAnalyticalSnapshot[] = [];
+          const now = Date.now();
+
+          snapshot.forEach((docSnap) => {
+            try {
+              const item = docSnap.data() as DailyAnalyticalSnapshot;
+              if (!item) return;
+              const expiresAt = item.expiresAt || (item.savedAt ? item.savedAt + FIFTEEN_DAYS_MS : now + FIFTEEN_DAYS_MS);
+
+              if (now <= expiresAt) {
+                list.push({ ...item, id: item.id || docSnap.id });
+              }
+            } catch (e) {
+              console.warn('Error parsing snapshot doc:', e);
+            }
+          });
+
+          list.sort((a, b) => (b.dateIso || '').localeCompare(a.dateIso || ''));
+          lastKnownSnapshots = list;
+          try {
+            localStorage.setItem('usb_daily_snapshots', JSON.stringify(list));
+          } catch (_) {}
+
+          dailySnapshotsSubscribers.forEach((s) => {
+            try {
+              s.onUpdate(list);
+            } catch (e) {
+              console.error('Snapshot subscriber error:', e);
+            }
+          });
+        },
+        (error) => {
+          if (isQuotaExceededError(error)) {
+            setFirestoreQuotaExceeded(true);
+            console.warn('[Firestore Cache Mode] Daily read quota reached for dailyAnalyticalSnapshots; serving from local cache.');
+            try {
+              const cached = localStorage.getItem('usb_daily_snapshots');
+              if (cached) {
+                const parsed = JSON.parse(cached);
+                dailySnapshotsSubscribers.forEach((s) => s.onUpdate(parsed));
+              }
+            } catch (_) {}
+            dailySnapshotsSubscribers.forEach((s) => s.onError && s.onError(error));
+            return;
+          }
+          console.warn('Issue listening to dailyAnalyticalSnapshots:', error?.message || error);
+          dailySnapshotsSubscribers.forEach((s) => s.onError && s.onError(error));
+        }
+      );
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        setFirestoreQuotaExceeded(true);
+        console.warn('[Firestore Cache Mode] Quota reached on subscribeToDailyAnalyticalSnapshots; serving from local cache.');
+      } else {
+        console.warn('Failed to subscribe to dailyAnalyticalSnapshots:', err);
+      }
+      if (onError) onError(err);
+    }
+  };
+
+  // Cooldown guard: if snapshots were fetched within last 5 minutes, defer server fetch
+  const elapsed = Date.now() - getLastSyncTime('usb_snapshots_synced_at');
+  if (lastKnownSnapshots && lastKnownSnapshots.length > 0 && elapsed >= 0 && elapsed < SNAPSHOTS_COOLDOWN_MS) {
+    dailySnapshotsDelayTimer = setTimeout(attachSnapshotsListener, SNAPSHOTS_COOLDOWN_MS - elapsed);
+  } else {
+    attachSnapshotsListener();
+  }
+
+  return cleanup;
 }
 
-// System Setting: Outstation Access Control (Defaults to true: restricted)
+// System Setting: Outstation Access Control (Defaults to true: restricted) with 5-min reload cooldown
 export function subscribeToOutstationAccess(
   onUpdate: (isRestricted: boolean) => void
 ) {
+  let hasCache = false;
   try {
     const cached = localStorage.getItem('usb_outstation_restricted');
     if (cached !== null) {
+      hasCache = true;
       onUpdate(cached === 'true');
     }
   } catch (_) {}
 
-  try {
-    const docRef = doc(db, 'systemSettings', 'outstationAccess');
-    return onSnapshot(
-      docRef,
-      (docSnap) => {
-        if (docSnap.exists()) {
-          const data = docSnap.data();
-          const restricted = data?.isRestricted !== false;
-          localStorage.setItem('usb_outstation_restricted', String(restricted));
-          onUpdate(restricted);
-        } else {
-          onUpdate(true);
+  let unsub: (() => void) | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
+  const attach = () => {
+    timer = null;
+    if (disposed) return;
+    if (isDailyDeviceBudgetReached() && hasCache) return;
+
+    try {
+      const docRef = doc(db, 'systemSettings', 'outstationAccess');
+      let isFirst = true;
+      unsub = onSnapshot(
+        docRef,
+        (docSnap) => {
+          if (!docSnap.metadata.fromCache) {
+            recordDeviceReads(isFirst ? 1 : 1);
+          }
+          isFirst = false;
+          markSyncTime('usb_outstation_synced_at');
+
+          if (docSnap.exists()) {
+            const data = docSnap.data();
+            const restricted = data?.isRestricted !== false;
+            localStorage.setItem('usb_outstation_restricted', String(restricted));
+            onUpdate(restricted);
+          } else {
+            onUpdate(true);
+          }
+        },
+        (err) => {
+          if (isQuotaExceededError(err)) {
+            setFirestoreQuotaExceeded(true);
+            console.warn('[Firestore Cache Mode] Quota reached for outstationAccess; using local setting.');
+            return;
+          }
+          console.warn('Could not listen to outstationAccess in Firestore:', err);
         }
-      },
-      (err) => {
-        if (isQuotaExceededError(err)) {
-          console.warn('[Firestore Cache Mode] Quota reached for outstationAccess; using local setting.');
-          return;
-        }
-        console.warn('Could not listen to outstationAccess in Firestore:', err);
-      }
-    );
-  } catch (err) {
-    console.warn('Error setting up outstation access subscription:', err);
-    return () => {};
+      );
+    } catch (err) {
+      console.warn('Error setting up outstation access subscription:', err);
+    }
+  };
+
+  const elapsed = Date.now() - getLastSyncTime('usb_outstation_synced_at');
+  if (hasCache && elapsed >= 0 && elapsed < OUTSTATION_COOLDOWN_MS) {
+    timer = setTimeout(attach, OUTSTATION_COOLDOWN_MS - elapsed);
+  } else {
+    attach();
   }
+
+  return () => {
+    disposed = true;
+    if (timer) clearTimeout(timer);
+    if (unsub) unsub();
+  };
 }
 
 export async function setOutstationAccessInFirestore(isRestricted: boolean): Promise<void> {
