@@ -308,12 +308,32 @@ export const CrewAnalyticalModal: React.FC<CrewAnalyticalModalProps> = ({
   const allProcessedRows = useMemo(() => {
     const combinedMap = new Map<string, SavedReport>();
 
-    // Real user-saved reports from Firestore/local take precedence
+    // 1. Verified historical reports (fallback)
+    verifiedFlightReports.forEach((r) => {
+      const flt = (r.flight || r.formData?.deptFlt || '').replace(/\D/g, '');
+      const d = parseDateToIso(r.date || r.formData?.date);
+      const key = `${d}_BS-${flt}`;
+      if (flt && d) combinedMap.set(key, r);
+    });
+
+    // 2. Archived backend snapshots
+    snapshots.forEach((snap) => {
+      if (Array.isArray(snap.reportsSnapshot)) {
+        snap.reportsSnapshot.forEach((r) => {
+          const flt = (r.flight || r.formData?.deptFlt || '').replace(/\D/g, '');
+          const d = parseDateToIso(r.date || r.formData?.date);
+          const key = `${d}_BS-${flt}`;
+          if (flt && d) combinedMap.set(key, r);
+        });
+      }
+    });
+
+    // 3. Real user-saved reports from Firestore/local take precedence
     savedReports.forEach((r) => {
       const flt = (r.flight || r.formData?.deptFlt || '').replace(/\D/g, '');
       const d = parseDateToIso(r.date || r.formData?.date);
       const key = `${d}_BS-${flt}`;
-      combinedMap.set(key, r);
+      if (flt && d) combinedMap.set(key, r);
     });
 
     const rows: CrewFlightRow[] = [];
@@ -414,7 +434,7 @@ export const CrewAnalyticalModal: React.FC<CrewAnalyticalModalProps> = ({
     });
 
     return rows;
-  }, [savedReports, scheduleFlights, effectiveStartIso]);
+  }, [savedReports, snapshots, scheduleFlights, effectiveStartIso, station]);
 
   // Unique sorted dates available starting from TODAY (newest to oldest)
   const availableDates = useMemo(() => {

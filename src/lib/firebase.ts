@@ -8,6 +8,8 @@ import {
   doc,
   setDoc,
   deleteDoc,
+  getDocFromServer,
+  getDocsFromServer,
   onSnapshot,
   query,
   orderBy,
@@ -16,6 +18,8 @@ import {
   Firestore
 } from 'firebase/firestore';
 import { SavedReport, ScheduleFlight, AdminNotice, UserLog, DailyAnalyticalSnapshot } from '../types';
+import { nov26VerifiedReports } from '../data/nov26VerifiedReports';
+import { buildDailyAnalyticalSnapshot, cleanFlightNum } from '../utils/analyticalSnapshotBuilder';
 import config from '../../firebase-applet-config.json';
 
 const app = !getApps().length ? initializeApp(config) : getApp();
@@ -516,6 +520,10 @@ export function subscribeToSavedReports(
               console.error('Subscriber callback error:', e);
             }
           });
+
+          if (isAdmin && !snapshot.metadata.fromCache) {
+            crosscheckAndBackfillNov26ToFirestore().catch(() => {});
+          }
         },
         (error) => {
           if (isQuotaExceededError(error)) {
@@ -1322,5 +1330,161 @@ export async function setOutstationAccessInFirestore(isRestricted: boolean): Pro
     }
     console.warn('Failed to update outstation access in Firestore:', err);
     throw err;
+  }
+}
+
+// =========================================================================
+// ONE-TIME ADMIN POST-QUOTA CROSSCHECK & BACKFILL FOR 26 NOV 26
+// Runs automatically only when an Admin gets a live (!fromCache) Firestore
+// response after daily read quota renewal. Preserves existing Firestore docs
+// (including officer-entered delayReason codes) and restores missing flights.
+// =========================================================================
+
+const NOV26_BACKFILL_DONE_KEY = 'usb_nov26_backfill_done_v2';
+let nov26BackfillInProgress = false;
+
+export async function crosscheckAndBackfillNov26ToFirestore(): Promise<void> {
+  if (nov26BackfillInProgress) return;
+  try {
+    if (localStorage.getItem(NOV26_BACKFILL_DONE_KEY) === 'true') return;
+  } catch (_) {}
+  if (isDailyDeviceBudgetReached()) return;
+
+  nov26BackfillInProgress = true;
+  try {
+    // 1. Live server read for 26 NOV 26 reports (single-field index, no composite index)
+    const nov26Query = query(
+      collection(db, 'savedReports'),
+      where('date', '==', '26 NOV 26')
+    );
+    const serverSnap = await getDocsFromServer(nov26Query);
+    recordDeviceReads(serverSnap.size || 1);
+
+    const existingByCode = new Map<string, SavedReport>();
+    serverSnap.forEach((docSnap) => {
+      const raw = docSnap.data();
+      if (!raw) return;
+      const rep = { ...raw, id: raw.id || docSnap.id } as SavedReport;
+      const code = cleanFlightNum(rep.formData?.deptFlt || rep.flight || rep.formData?.arvFlt || '');
+      if (!code) return;
+      const prev = existingByCode.get(code);
+      if (!prev) {
+        existingByCode.set(code, rep);
+      } else {
+        const tCurr = rep.createdAt || (rep.timestamp ? new Date(rep.timestamp).getTime() : 0);
+        const tPrev = prev.createdAt || (prev.timestamp ? new Date(prev.timestamp).getTime() : 0);
+        if (tCurr >= tPrev) {
+          existingByCode.set(code, rep);
+        }
+      }
+    });
+
+    // 2. Write only missing verified 26 NOV 26 flights to Firestore
+    const combinedByCode = new Map<string, SavedReport>(existingByCode);
+    const backfilledReports: SavedReport[] = [];
+
+    for (const vRep of nov26VerifiedReports) {
+      const code = cleanFlightNum(vRep.formData?.deptFlt || vRep.flight);
+      if (!code) continue;
+      if (!existingByCode.has(code)) {
+        const cleanRep = sanitizeForFirestore(vRep);
+        await setDoc(doc(db, 'savedReports', cleanRep.id), cleanRep, { merge: true });
+        backfilledReports.push(cleanRep);
+        combinedByCode.set(code, cleanRep);
+      }
+    }
+
+    // 3. Ensure BS-173 is included in schedules/global_schedule if 26 NOV schedule is active
+    try {
+      const schedRef = doc(db, 'schedules', 'global_schedule');
+      const schedSnap = await getDocFromServer(schedRef);
+      recordDeviceReads(1);
+      if (schedSnap.exists()) {
+        const schedData = schedSnap.data();
+        const dateHeader = String(schedData?.dateHeader || '').toUpperCase();
+        const flights: ScheduleFlight[] = Array.isArray(schedData?.flights) ? schedData.flights : [];
+        const isNov26Schedule =
+          dateHeader.includes('26 NOV') ||
+          (!dateHeader && flights.some((f) => String(f?.dateStr || '').toUpperCase().includes('26 NOV')));
+
+        if (isNov26Schedule && !flights.some((f) => cleanFlightNum(f.flightNum || f.flightFull) === '173')) {
+          const bs173: ScheduleFlight = {
+            id: 'flst-26nov-bs173',
+            flightNum: '173',
+            flightFull: 'BS-173',
+            sector: 'CXB',
+            dateStr: '26 NOV 26',
+            timeStr: '11:30',
+            aircraft: 'S2-BBN',
+            paxLoad: '0',
+            isDeparture: true,
+            formattedDisplay: 'BS-173-CXB-S2-BBN-0-11:30'
+          };
+          const updatedFlights = [...flights, bs173];
+          await setDoc(
+            schedRef,
+            sanitizeForFirestore({
+              ...schedData,
+              flights: updatedFlights,
+              updatedAt: new Date().toISOString()
+            }),
+            { merge: true }
+          );
+          try {
+            localStorage.setItem('usb_schedule_data', JSON.stringify(updatedFlights));
+          } catch (_) {}
+        }
+      }
+    } catch (schedErr) {
+      if (isQuotaExceededError(schedErr)) {
+        throw schedErr;
+      }
+      console.warn('[Backfill 26 NOV 26] Schedule check warning:', schedErr);
+    }
+
+    // 4. Update SNAPSHOT_2026-11-26_DAC in dailyAnalyticalSnapshots
+    const dacDepartures = Array.from(combinedByCode.values()).filter((r) => {
+      const route = (r.formData?.deptRoute || r.route || '').toUpperCase().trim();
+      return !(route.endsWith('-DAC') && !route.startsWith('DAC-'));
+    });
+
+    if (dacDepartures.length > 0) {
+      const snapshotPayload = buildDailyAnalyticalSnapshot(dacDepartures, '2026-11-26', 'DAC', {
+        name: 'ADMIN_BACKFILL_26NOV',
+        id: '0088'
+      });
+      await saveDailyAnalyticalSnapshotToFirestore(snapshotPayload);
+    }
+
+    // 5. Refresh in-memory & local cache if new reports were restored
+    if (backfilledReports.length > 0 && activeSavedReportsScopeKey === 'ADMIN') {
+      const merged = normalizeAndDedupeReports([
+        ...backfilledReports,
+        ...(lastKnownSavedReports || [])
+      ]);
+      lastKnownSavedReports = merged;
+      try {
+        localStorage.setItem('usb_reports', JSON.stringify(merged));
+      } catch (_) {}
+      savedReportsSubscribers.forEach((s) => {
+        try {
+          s.onUpdate(merged);
+        } catch (_) {}
+      });
+      console.log(`[Backfill 26 NOV 26] Synced ${backfilledReports.length} missing report(s) to Firestore & updated snapshot.`);
+    }
+
+    try {
+      localStorage.setItem(NOV26_BACKFILL_DONE_KEY, 'true');
+    } catch (_) {}
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      setFirestoreQuotaExceeded(true);
+      console.warn('[Backfill 26 NOV 26] Read quota still exceeded; will retry automatically on next live Admin sync.');
+      return;
+    }
+    console.warn('[Backfill 26 NOV 26] Deferred due to error:', err);
+  } finally {
+    nov26BackfillInProgress = false;
   }
 }

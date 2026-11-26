@@ -155,8 +155,25 @@ export const CompleteFlightModal: React.FC<CompleteFlightModalProps> = ({
         }
       }
     });
+
+    // Include additional flight BS-173 (DAC-CXB, STD 1130, S2-BBN) for 26 NOV 26 reconciliation
+    if (selectedIsoDate === '2026-11-26' && !map.has('173')) {
+      map.set('173', {
+        id: 'flst-26nov-bs173',
+        flightNum: '173',
+        flightFull: 'BS-173',
+        sector: 'CXB',
+        dateStr: '26 NOV 26',
+        timeStr: '11:30',
+        aircraft: 'S2-BBN',
+        paxLoad: '0',
+        isDeparture: true,
+        formattedDisplay: 'BS-173-CXB-S2-BBN-0-11:30'
+      });
+    }
+
     return Array.from(map.values());
-  }, [targetFlights]);
+  }, [targetFlights, selectedIsoDate]);
 
   // Reconcile scheduled departure flights with saved reports for the SELECTED DATE
   const flightReconciliation = targetFlightsDeduplicated.map((sf) => {

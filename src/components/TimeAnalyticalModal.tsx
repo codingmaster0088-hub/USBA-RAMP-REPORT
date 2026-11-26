@@ -229,11 +229,16 @@ export const TimeAnalyticalModal: React.FC<TimeAnalyticalModalProps> = ({
     }));
   }, [searchMatchedReports]);
 
-  // Comprehensive list of dates that contain flight records in database
+  // Comprehensive list of dates that contain flight records in database (deduplicated per flight per date)
   const availableDatesList = useMemo(() => {
-    const counts = new Map<string, { iso: string; display: string; count: number }>();
+    const counts = new Map<string, { iso: string; display: string; flightKeys: Set<string>; fallbackCount: number }>();
+    const activeStn = (station || 'DAC').toUpperCase();
 
     allReportsPool.forEach((r) => {
+      if (r.id && deletedFlightIds.has(r.id)) return;
+      const dRoute = (r.formData?.deptRoute || r.route || '').toUpperCase().trim();
+      if (activeStn === 'DAC' && dRoute.endsWith('-DAC') && !dRoute.startsWith('DAC-')) return;
+
       const rDateStr = (r.formData?.date || r.date || '').trim();
       let iso = parseDateToIso(rDateStr);
       if (!iso || !iso.startsWith('20')) {
@@ -248,12 +253,21 @@ export const TimeAnalyticalModal: React.FC<TimeAnalyticalModalProps> = ({
         }
       }
       if (iso && iso.startsWith('20')) {
-        const existing = counts.get(iso);
+        const deptFlt = cleanFlightNum(r.formData?.deptFlt || '');
+        const mainFlt = cleanFlightNum(r.flight || '');
+        const arvFlt = cleanFlightNum(r.formData?.arvFlt || '');
+        const fltClean = deptFlt || mainFlt || arvFlt;
+        if (fltClean && deletedFlightNumbers.has(fltClean)) return;
+
+        const fltKey = fltClean ? `BS-${fltClean}` : (r.id || `${dRoute}_${r.formData?.std || ''}`);
         const display = formatIsoToDDMMMYY(iso);
-        if (existing) {
-          existing.count += 1;
-        } else {
-          counts.set(iso, { iso, display, count: 1 });
+        let existing = counts.get(iso);
+        if (!existing) {
+          existing = { iso, display, flightKeys: new Set(), fallbackCount: 0 };
+          counts.set(iso, existing);
+        }
+        if (fltKey) {
+          existing.flightKeys.add(fltKey);
         }
       }
     });
@@ -263,19 +277,38 @@ export const TimeAnalyticalModal: React.FC<TimeAnalyticalModalProps> = ({
       const iso = snap.dateIso || parseDateToIso(snap.dateDisplay);
       if (iso && iso.startsWith('20')) {
         const count = snap.totalReportsCount || (snap.reportsSnapshot ? snap.reportsSnapshot.length : 0);
-        if (!counts.has(iso) || (counts.get(iso)?.count === 0 && count > 0)) {
-          counts.set(iso, { iso, display: snap.dateDisplay || formatIsoToDDMMMYY(iso), count });
+        const existing = counts.get(iso);
+        if (!existing) {
+          counts.set(iso, {
+            iso,
+            display: snap.dateDisplay || formatIsoToDDMMMYY(iso),
+            flightKeys: new Set(),
+            fallbackCount: count
+          });
+        } else if (existing.flightKeys.size === 0 && count > 0) {
+          existing.fallbackCount = count;
         }
       }
     });
 
     // Ensure today is always present in date list
     if (!counts.has(todayIso)) {
-      counts.set(todayIso, { iso: todayIso, display: formatIsoToDDMMMYY(todayIso), count: 0 });
+      counts.set(todayIso, {
+        iso: todayIso,
+        display: formatIsoToDDMMMYY(todayIso),
+        flightKeys: new Set(),
+        fallbackCount: 0
+      });
     }
 
-    return Array.from(counts.values()).sort((a, b) => b.iso.localeCompare(a.iso));
-  }, [allReportsPool, snapshots, todayIso]);
+    return Array.from(counts.values())
+      .map((entry) => ({
+        iso: entry.iso,
+        display: entry.display,
+        count: entry.flightKeys.size > 0 ? entry.flightKeys.size : entry.fallbackCount
+      }))
+      .sort((a, b) => b.iso.localeCompare(a.iso));
+  }, [allReportsPool, snapshots, todayIso, station, deletedFlightIds, deletedFlightNumbers]);
 
   // Find the most recent date that has flight records
   const mostRecentDateWithFlights = useMemo(() => {
@@ -676,10 +709,11 @@ export const TimeAnalyticalModal: React.FC<TimeAnalyticalModalProps> = ({
       }
     });
 
-    // 3. Add verified historical reports (including 24 AUG BS-309 and BS-349, 24 SEP BS-187 and BS-121) if not already present
+    // 3. Add verified historical reports (including 24 AUG BS-309 and BS-349, 24 SEP BS-187 and BS-121, 26 NOV reports) if not already present
     verifiedFlightReports.forEach((r) => {
       if (is03SepViewing && isBs307Flight(r)) return;
       if (isFlightDeleted(r)) return;
+      if (isInboundFlight(r)) return;
       if (!isReportMatchingSelectedDate(r, selectedIsoDate)) return;
 
       const deptFlt = cleanFlightNum(r.formData?.deptFlt || '');
@@ -927,8 +961,8 @@ export const TimeAnalyticalModal: React.FC<TimeAnalyticalModalProps> = ({
       const expiresDateObj = new Date(expiresAt);
       const expiresDateStr = `${String(expiresDateObj.getDate()).padStart(2, '0')} ${expiresDateObj.toLocaleString('en-US', { month: 'short' }).toUpperCase()} ${expiresDateObj.getFullYear()}`;
 
-      // Extract raw reports matching selected date
-      const dateReports = savedReports.filter((r) => isReportMatchingSelectedDate(r, selectedIsoDate));
+      // Extract deduplicated merged reports matching selected date (live + snapshot + verified)
+      const dateReports = dedupedDateReports;
 
       const snapshotPayload: DailyAnalyticalSnapshot = {
         id: `SNAPSHOT_${selectedIsoDate}_${station || 'ALL'}`,

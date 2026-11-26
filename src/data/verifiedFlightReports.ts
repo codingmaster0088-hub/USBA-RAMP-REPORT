@@ -1,4 +1,5 @@
 import { SavedReport } from '../types';
+import { nov26VerifiedReports } from './nov26VerifiedReports';
 
 export const verifiedFlightReports: SavedReport[] = [
   // ===================== 22 AUG 26 REPORTS =====================
@@ -794,5 +795,6 @@ export const verifiedFlightReports: SavedReport[] = [
       docin: '0000',
       docout: '0000'
     }
-  }
+  },
+  ...nov26VerifiedReports
 ];
