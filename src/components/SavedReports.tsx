@@ -99,14 +99,16 @@ export const SavedReports: React.FC<SavedReportsProps> = ({
     }
   });
 
-  // Only fetch snapshots from Firestore if officer explicitly taps YESTERDAY (keeps default boot reads at 0 for snapshots)
+  const hasAdminAccess = Boolean(isAdmin || isSuperAdmin);
+
+  // Only fetch snapshots from Firestore if Admin explicitly taps YESTERDAY (officers only see their own reports!)
   useEffect(() => {
-    if (timeFilter !== 'YESTERDAY') return;
+    if (!hasAdminAccess || timeFilter !== 'YESTERDAY') return;
     const unsub = subscribeToDailyAnalyticalSnapshots((list) => {
       setSnapshotReports(list || []);
     });
     return () => unsub();
-  }, [timeFilter]);
+  }, [hasAdminAccess, timeFilter]);
 
   const handleEditClick = (report: SavedReport) => {
     if (isReportLocked(report, isSuperAdmin)) {
@@ -151,20 +153,32 @@ export const SavedReports: React.FC<SavedReportsProps> = ({
     return `${mins}m left`;
   };
 
-  // Filter logic: Station filter (Only officer station, or super admin filter) + Deduplicate by flight & date + 20H Active Shift
+  // Filter logic: Strict Officer Isolation (only own officerId unless Admin/SuperAdmin) + Station filter + Deduplicate + 20H Active Shift
   const { filteredReports, active20HCount, todayCount, yesterdayCount } = useMemo(() => {
-    // Merge savedReports with archived snapshot reports so YESTERDAY view stays complete even with 55-doc live limit
     const combinedById = new Map<string, SavedReport>();
-    savedReports.forEach((rep) => combinedById.set(rep.id, rep));
-    snapshotReports.forEach((snap) => {
-      if (Array.isArray(snap.reportsSnapshot)) {
-        snap.reportsSnapshot.forEach((rep) => {
-          if (!combinedById.has(rep.id)) {
-            combinedById.set(rep.id, rep);
-          }
-        });
+    const currentOfficerId = (user?.id || '').trim().toUpperCase();
+
+    savedReports.forEach((rep) => {
+      if (!hasAdminAccess) {
+        if (!currentOfficerId || (rep.officerId || '').trim().toUpperCase() !== currentOfficerId) {
+          return;
+        }
       }
+      combinedById.set(rep.id, rep);
     });
+
+    // Only Admins merge archived snapshot reports (which contain all officers' reports)
+    if (hasAdminAccess) {
+      snapshotReports.forEach((snap) => {
+        if (Array.isArray(snap.reportsSnapshot)) {
+          snap.reportsSnapshot.forEach((rep) => {
+            if (!combinedById.has(rep.id)) {
+              combinedById.set(rep.id, rep);
+            }
+          });
+        }
+      });
+    }
 
     // 1. Station-based filtering
     const stationMatched = Array.from(combinedById.values()).filter((rep) => {
@@ -267,7 +281,9 @@ export const SavedReports: React.FC<SavedReportsProps> = ({
               SAVED TURNAROUND REPORTS ({filteredReports.length})
             </h2>
             <p className={`text-[10px] mt-0.5 ${isDarkMode ? 'text-slate-400' : 'text-slate-600 font-bold'}`}>
-              15-Day Rolling Retention • Auto-purged after 15 days • Live Cloud Sync
+              {hasAdminAccess
+                ? 'Admin View (All Officers) • 15-Day Rolling Retention • Live Cloud Sync'
+                : `My Generated Reports Only (ID-${user?.id || 'OFFICER'}) • Live Cloud Sync`}
             </p>
           </div>
 

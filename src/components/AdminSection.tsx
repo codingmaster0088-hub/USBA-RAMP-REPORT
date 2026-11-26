@@ -49,6 +49,7 @@ interface AdminSectionProps {
   onToggleOutstationRestricted?: (restricted: boolean) => void;
   isLiveConnected?: boolean;
   isQuotaExceeded?: boolean;
+  onAdminPinChange?: (pin: string) => void;
 }
 
 export const AdminSection: React.FC<AdminSectionProps> = ({
@@ -66,7 +67,8 @@ export const AdminSection: React.FC<AdminSectionProps> = ({
   isOutstationRestricted = true,
   onToggleOutstationRestricted,
   isLiveConnected = true,
-  isQuotaExceeded = false
+  isQuotaExceeded = false,
+  onAdminPinChange
 }) => {
   // Role-based Admin Authentication State
   // usba0088: Office Management / Admin (Only 1. NOTICE and 2. TIME ANALYTICAL)
@@ -110,12 +112,14 @@ export const AdminSection: React.FC<AdminSectionProps> = ({
       setUnlockedRole('SUPER_ADMIN');
       sessionStorage.setItem('usb_admin_unlocked_pin', '11126377');
       sessionStorage.setItem('usb_admin_role', 'SUPER_ADMIN');
+      if (onAdminPinChange) onAdminPinChange('11126377');
       setPinError('');
       showToast('Super Admin Verified', 'Master Control Unlocked (Full Access)', 'success');
     } else if (entered === 'usba0088') {
       setUnlockedRole('MANAGEMENT');
       sessionStorage.setItem('usb_admin_unlocked_pin', 'usba0088');
       sessionStorage.setItem('usb_admin_role', 'MANAGEMENT');
+      if (onAdminPinChange) onAdminPinChange('usba0088');
       setPinError('');
       showToast('Admin Access Verified', 'Authorized: 1. Notice & 2. Time Analytical', 'success');
     } else {
@@ -129,6 +133,7 @@ export const AdminSection: React.FC<AdminSectionProps> = ({
     setUnlockedRole(null);
     sessionStorage.removeItem('usb_admin_unlocked_pin');
     sessionStorage.removeItem('usb_admin_role');
+    if (onAdminPinChange) onAdminPinChange('');
     setAdminPin('');
     setActiveModal(null);
     showToast('Admin Panel Locked', 'Password required to re-enter', 'info');

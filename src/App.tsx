@@ -91,7 +91,24 @@ export default function App() {
     });
   };
 
-  // Saved Reports state with Firebase real-time sync
+  const [unlockedAdminPin, setUnlockedAdminPin] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem('usb_admin_unlocked_pin') || '';
+    } catch {
+      return '';
+    }
+  });
+
+  const isAdminAccess = Boolean(
+    user &&
+      (user.id === '1425' ||
+        user.id === '0088' ||
+        unlockedAdminPin === ADMIN_PIN ||
+        unlockedAdminPin === SUPER_ADMIN_PIN)
+  );
+  const isSuperAdminAccess = unlockedAdminPin === SUPER_ADMIN_PIN;
+
+  // Saved Reports state with Firebase real-time sync (strictly scoped for officers vs full view for admins)
   const [savedReports, setSavedReports] = useState<SavedReport[]>(() => {
     try {
       const saved = localStorage.getItem('usb_reports');
@@ -102,24 +119,45 @@ export default function App() {
           (r) => !r.id.startsWith('demo-') && !r.id.startsWith('sub-')
         );
       }
-      // Merge verified flight reports (22 Aug & 23 Aug) if not present
-      const existingKeys = new Set(
-        currentList.map(
-          (r) =>
-            `${cleanFlightNum(r.flight || r.formData?.deptFlt || r.formData?.arvFlt || '')}-${parseDateToIso(r.date || r.formData?.date || '')}`
-        )
+
+      const savedUserRaw = localStorage.getItem('usb_user');
+      const savedUser: UserProfile | null = savedUserRaw ? JSON.parse(savedUserRaw) : null;
+      const savedPin = sessionStorage.getItem('usb_admin_unlocked_pin') || '';
+      const hasAdminOnBoot = Boolean(
+        savedUser &&
+          (savedUser.id === '1425' ||
+            savedUser.id === '0088' ||
+            savedPin === ADMIN_PIN ||
+            savedPin === SUPER_ADMIN_PIN)
       );
-      verifiedFlightReports.forEach((rep) => {
-        const key = `${cleanFlightNum(rep.flight || rep.formData?.deptFlt || rep.formData?.arvFlt || '')}-${parseDateToIso(rep.date || rep.formData?.date || '')}`;
-        if (!existingKeys.has(key)) {
-          currentList.push(rep);
-          existingKeys.add(key);
-        }
-      });
-      localStorage.setItem('usb_reports', JSON.stringify(currentList));
-      return currentList;
+
+      if (hasAdminOnBoot) {
+        // Merge verified flight reports (22 Aug & 23 Aug) only for Admin accounts
+        const existingKeys = new Set(
+          currentList.map(
+            (r) =>
+              `${cleanFlightNum(r.flight || r.formData?.deptFlt || r.formData?.arvFlt || '')}-${parseDateToIso(r.date || r.formData?.date || '')}`
+          )
+        );
+        verifiedFlightReports.forEach((rep) => {
+          const key = `${cleanFlightNum(rep.flight || rep.formData?.deptFlt || rep.formData?.arvFlt || '')}-${parseDateToIso(rep.date || rep.formData?.date || '')}`;
+          if (!existingKeys.has(key)) {
+            currentList.push(rep);
+            existingKeys.add(key);
+          }
+        });
+        localStorage.setItem('usb_reports', JSON.stringify(currentList));
+        return currentList;
+      }
+
+      // Regular officer on boot: strictly filter to only their own officerId
+      if (savedUser?.id) {
+        const targetId = savedUser.id.trim().toUpperCase();
+        return currentList.filter((r) => (r.officerId || '').trim().toUpperCase() === targetId);
+      }
+      return [];
     } catch {
-      return verifiedFlightReports;
+      return [];
     }
   });
 
@@ -254,18 +292,21 @@ export default function App() {
   const activeSavedCount = useMemo(() => {
     const now = Date.now();
     const TWENTY_HOURS_MS = 20 * 60 * 60 * 1000;
-    const isSuperAdmin = sessionStorage.getItem('usb_admin_unlocked_pin') === '11126377';
     const userStation = (user?.station || 'DAC').toUpperCase();
+    const currentOfficerId = (user?.id || '').trim().toUpperCase();
 
     return savedReports.filter((r) => {
-      if (!isSuperAdmin) {
+      if (!isAdminAccess) {
+        if ((r.officerId || '').trim().toUpperCase() !== currentOfficerId) return false;
+      }
+      if (!isSuperAdminAccess) {
         const reportStation = (r.formData?.station || 'DAC').toUpperCase();
         if (reportStation !== userStation) return false;
       }
       const t = r.createdAt || (r.timestamp ? new Date(r.timestamp).getTime() : 0);
       return t > 0 ? now - t <= TWENTY_HOURS_MS : true;
     }).length;
-  }, [savedReports, user?.station]);
+  }, [savedReports, user?.station, user?.id, isAdminAccess, isSuperAdminAccess]);
 
   // Track Firestore daily quota exhaustion globally
   useEffect(() => {
@@ -280,9 +321,9 @@ export default function App() {
 
   const isAuthenticated = Boolean(user);
 
-  // Subscribe to Firebase Firestore real-time updates for Saved Reports, Schedules & Notices (only when logged in)
+  // Subscribe to Firebase Firestore real-time updates for Saved Reports (strictly scoped by officer vs admin), Schedules & Notices
   useEffect(() => {
-    if (!isAuthenticated) return;
+    if (!isAuthenticated || !user) return;
 
     const unsubReports = subscribeToSavedReports(
       (reports) => {
@@ -300,7 +341,8 @@ export default function App() {
         setSavedReports(validReports);
         setIsLiveConnected(true);
       },
-      () => setIsLiveConnected(false)
+      () => setIsLiveConnected(false),
+      { officerId: user.id, isAdmin: isAdminAccess }
     );
 
     const unsubSchedule = subscribeToSchedule((data) => {
@@ -334,9 +376,9 @@ export default function App() {
       unsubSchedule();
       unsubNotices();
     };
-  }, [isAuthenticated]);
+  }, [isAuthenticated, user?.id, isAdminAccess]);
 
-  // Subscribe to User Activity Logs ONLY when Admin tab is active (saves 25-50 reads/session for every regular officer)
+  // Subscribe to User Activity Logs ONLY when Admin tab is active (saves 20-50 reads/session for every regular officer)
   useEffect(() => {
     if (!isAuthenticated || activeTab !== 'admin') return;
 
@@ -349,10 +391,9 @@ export default function App() {
     };
   }, [isAuthenticated, activeTab]);
 
-  // Automated 23:55 Daily Outstation Analytical Snapshot Auto-Save to Firestore (15-day retention)
-  // Saves all outstation departure reports created till 23:55 every day, starting from today
+  // Automated 23:55 Daily Outstation Analytical Snapshot Auto-Save to Firestore (Admin sessions only so partial officer lists never overwrite)
   useEffect(() => {
-    if (!isAuthenticated) return;
+    if (!isAuthenticated || !isAdminAccess) return;
     const checkAndAutoSaveOutstations = async () => {
       const todayIso = new Date().toISOString().slice(0, 10);
       const now = new Date();
@@ -402,7 +443,7 @@ export default function App() {
     checkAndAutoSaveOutstations();
     const interval = setInterval(checkAndAutoSaveOutstations, 60000);
     return () => clearInterval(interval);
-  }, [isAuthenticated]);
+  }, [isAuthenticated, isAdminAccess]);
 
   // Show Toast after login auto-reload
   useEffect(() => {
@@ -518,6 +559,14 @@ export default function App() {
       return;
     }
 
+    // If a different user logs in, clear previous session's reports and admin unlock state
+    if (user?.id !== newUser.id) {
+      sessionStorage.removeItem('usb_admin_unlocked_pin');
+      sessionStorage.removeItem('usb_admin_role');
+      setUnlockedAdminPin('');
+      setSavedReports([]);
+    }
+
     setUser(newUser);
     localStorage.setItem('usb_user', JSON.stringify(newUser));
     localStorage.setItem('usb_last_activity', Date.now().toString());
@@ -537,6 +586,10 @@ export default function App() {
     setTimeout(() => {
       localStorage.removeItem('usb_user');
       localStorage.removeItem('usb_last_activity');
+      sessionStorage.removeItem('usb_admin_unlocked_pin');
+      sessionStorage.removeItem('usb_admin_role');
+      setUnlockedAdminPin('');
+      setSavedReports([]);
       setUser(null);
     }, 1000);
   };
@@ -725,6 +778,7 @@ export default function App() {
   const handleSuperAdminUnlock = (pin: string): boolean => {
     if (pin === SUPER_ADMIN_PIN) {
       sessionStorage.setItem('usb_admin_unlocked_pin', pin);
+      setUnlockedAdminPin(pin);
       showToast('Super Admin Mode Unlocked', 'Direct edit privilege enabled', 'success');
       return true;
     }
@@ -1000,53 +1054,55 @@ export default function App() {
         `${isCreatingSeparatedFlight ? 'Created separate flight' : existingId ? 'Updated' : 'Saved'} report for ${newEntry.flight} (${newEntry.route})`
       );
 
-      // Auto-update 30-Day Daily Analytical Snapshot in Firestore Backend Storage
-      try {
-        const targetDateIso = parseDateToIso(newEntry.date || newEntry.formData?.date);
-        const updatedList = [
-          newEntry,
-          ...savedReports.filter((r) => {
-            if (r.id === id) return false;
-            const rFltClean = cleanFlightNum(r.flight || r.formData?.deptFlt || r.formData?.arvFlt || '');
-            const rDateIso = parseDateToIso(r.date || r.formData?.date || '');
-            if (rFltClean === targetFlightClean && rDateIso === targetDateIso) {
-              return false;
-            }
-            return true;
-          })
-        ];
+      // Auto-update Daily Analytical Snapshot ONLY in Admin sessions (so regular officers' scoped lists never overwrite full-day archive)
+      if (isAdminAccess) {
+        try {
+          const targetDateIso = parseDateToIso(newEntry.date || newEntry.formData?.date);
+          const updatedList = [
+            newEntry,
+            ...savedReports.filter((r) => {
+              if (r.id === id) return false;
+              const rFltClean = cleanFlightNum(r.flight || r.formData?.deptFlt || r.formData?.arvFlt || '');
+              const rDateIso = parseDateToIso(r.date || r.formData?.date || '');
+              if (rFltClean === targetFlightClean && rDateIso === targetDateIso) {
+                return false;
+              }
+              return true;
+            })
+          ];
 
-        const reportsForDate = updatedList.filter((r) => {
-          const rDateIso = parseDateToIso(r.date || r.formData?.date);
-          return rDateIso === targetDateIso;
-        });
+          const reportsForDate = updatedList.filter((r) => {
+            const rDateIso = parseDateToIso(r.date || r.formData?.date);
+            return rDateIso === targetDateIso;
+          });
 
-        const snapshotPayload = buildDailyAnalyticalSnapshot(
-          reportsForDate,
-          targetDateIso,
-          activeUser.station || 'DAC',
-          { name: activeUser.name || 'RAMP OFFICER', id: activeUser.id || '0000' }
-        );
-
-        await saveDailyAnalyticalSnapshotToFirestore(snapshotPayload);
-
-        // Check if all scheduled departure flights for today are completed
-        const departureFlights = scheduleFlights.filter((f) => f.isDeparture !== false);
-        const targetCount = departureFlights.length > 0 ? departureFlights.length : 41;
-
-        if (reportsForDate.length >= targetCount) {
-          showToast(
-            'Daily Flight Schedule Completed!',
-            `All ${reportsForDate.length}/${targetCount} flights completed & auto-archived in 30-Day Backend Storage`,
-            'success'
+          const snapshotPayload = buildDailyAnalyticalSnapshot(
+            reportsForDate,
+            targetDateIso,
+            activeUser.station || 'DAC',
+            { name: activeUser.name || 'RAMP OFFICER', id: activeUser.id || '0000' }
           );
-          logUserAction(
-            'OTHER',
-            `Auto-archived full daily snapshot (${snapshotPayload.dateDisplay}, ${reportsForDate.length} flights) to 30-day backend storage`
-          );
+
+          await saveDailyAnalyticalSnapshotToFirestore(snapshotPayload);
+
+          // Check if all scheduled departure flights for today are completed
+          const departureFlights = scheduleFlights.filter((f) => f.isDeparture !== false);
+          const targetCount = departureFlights.length > 0 ? departureFlights.length : 41;
+
+          if (reportsForDate.length >= targetCount) {
+            showToast(
+              'Daily Flight Schedule Completed!',
+              `All ${reportsForDate.length}/${targetCount} flights completed & auto-archived in 15-Day Backend Storage`,
+              'success'
+            );
+            logUserAction(
+              'OTHER',
+              `Auto-archived full daily snapshot (${snapshotPayload.dateDisplay}, ${reportsForDate.length} flights) to 15-day backend storage`
+            );
+          }
+        } catch (snapErr) {
+          console.error('Auto daily analytical snapshot save error:', snapErr);
         }
-      } catch (snapErr) {
-        console.error('Auto daily analytical snapshot save error:', snapErr);
       }
     } catch (e) {
       console.error('Sync failed:', e);
@@ -1180,7 +1236,7 @@ export default function App() {
             onStartReportWithFlight={handleStartReportWithFlight}
             onStartReport={handleStartReport}
             isDarkMode={isDarkMode}
-            isAdmin={user?.id === '1425' || sessionStorage.getItem('usb_admin_unlocked_pin') === ADMIN_PIN || sessionStorage.getItem('usb_admin_unlocked_pin') === SUPER_ADMIN_PIN}
+            isAdmin={isAdminAccess}
             onDeleteNotice={handleDeleteNotice}
           />
         )}
@@ -1195,7 +1251,7 @@ export default function App() {
             onDownloadJPG={handleDownloadJPG}
             onNewReport={handleNewReport}
             isDarkMode={isDarkMode}
-            isSuperAdmin={sessionStorage.getItem('usb_admin_unlocked_pin') === SUPER_ADMIN_PIN}
+            isSuperAdmin={isSuperAdminAccess}
             onSuperAdminUnlock={handleSuperAdminUnlock}
           />
         )}
@@ -1214,8 +1270,8 @@ export default function App() {
             onSaveUploadedReport={handleSaveReport}
             onSuperAdminUnlock={handleSuperAdminUnlock}
             isDarkMode={isDarkMode}
-            isAdmin={user?.id === '1425' || user?.id === '0088' || sessionStorage.getItem('usb_admin_unlocked_pin') === SUPER_ADMIN_PIN}
-            isSuperAdmin={sessionStorage.getItem('usb_admin_unlocked_pin') === SUPER_ADMIN_PIN}
+            isAdmin={isAdminAccess}
+            isSuperAdmin={isSuperAdminAccess}
           />
         )}
 
@@ -1237,6 +1293,7 @@ export default function App() {
             onToggleOutstationRestricted={handleToggleOutstationAccess}
             isLiveConnected={isLiveConnected}
             isQuotaExceeded={isQuotaExceeded}
+            onAdminPinChange={setUnlockedAdminPin}
           />
         )}
       </main>
@@ -1247,7 +1304,7 @@ export default function App() {
           notice={activePopupNotice}
           onClose={handleAcknowledgeNotice}
           isDarkMode={isDarkMode}
-          isAdmin={user?.id === '1425' || sessionStorage.getItem('usb_admin_unlocked_pin') === ADMIN_PIN || sessionStorage.getItem('usb_admin_unlocked_pin') === SUPER_ADMIN_PIN}
+          isAdmin={isAdminAccess}
           onDeleteNotice={handleDeleteNotice}
         />
       )}

@@ -298,27 +298,79 @@ let savedReportsSubscribers: Array<{
 let savedReportsUnsub: (() => void) | null = null;
 let savedReportsDelayTimer: ReturnType<typeof setTimeout> | null = null;
 let lastKnownSavedReports: SavedReport[] | null = null;
+let activeSavedReportsScopeKey: string | null = null;
+
+export interface SavedReportsScope {
+  officerId?: string | null;
+  isAdmin?: boolean;
+}
+
+function filterReportsByScope(reports: SavedReport[], isAdmin: boolean, officerId: string): SavedReport[] {
+  if (isAdmin) return reports;
+  if (!officerId) return [];
+  const targetId = officerId.trim().toUpperCase();
+  return reports.filter((r) => (r.officerId || '').trim().toUpperCase() === targetId);
+}
 
 export function subscribeToSavedReports(
   onUpdate: (reports: SavedReport[]) => void,
-  onError?: (err: any) => void
+  onError?: (err: any) => void,
+  scope?: SavedReportsScope
 ) {
-  // 1. Serve in-memory or cached reports immediately
+  const isAdmin = Boolean(scope?.isAdmin);
+  const cleanOfficerId = (scope?.officerId || '').trim();
+  const scopeKey = isAdmin ? 'ADMIN' : (cleanOfficerId ? `OFFICER_${cleanOfficerId.toUpperCase()}` : 'NONE');
+
+  // If scope changed (e.g. user logged in as another officer or unlocked Admin PIN), reset active listener cleanly
+  if (activeSavedReportsScopeKey !== scopeKey) {
+    if (savedReportsDelayTimer) {
+      clearTimeout(savedReportsDelayTimer);
+      savedReportsDelayTimer = null;
+    }
+    if (savedReportsUnsub) {
+      savedReportsUnsub();
+      savedReportsUnsub = null;
+    }
+    activeSavedReportsScopeKey = scopeKey;
+    lastKnownSavedReports = null;
+
+    try {
+      const prevStoredScope = localStorage.getItem('usb_reports_scope_key');
+      if (prevStoredScope !== scopeKey) {
+        // Clear sync timestamps so the new scope fetches fresh data for its own role/officer
+        localStorage.removeItem('usb_reports_synced_at');
+        localStorage.removeItem('usb_reports_full_sync_at');
+        localStorage.removeItem('usb_reports_last_ts');
+        localStorage.setItem('usb_reports_scope_key', scopeKey);
+      }
+    } catch (_) {}
+  }
+
+  // 1. Serve in-memory or cached reports immediately (strictly filtered for current scope!)
   if (lastKnownSavedReports) {
-    onUpdate(lastKnownSavedReports);
+    onUpdate(filterReportsByScope(lastKnownSavedReports, isAdmin, cleanOfficerId));
   } else {
     try {
       const cached = localStorage.getItem('usb_reports');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          lastKnownSavedReports = parsed;
-          onUpdate(parsed);
-        }
+      const parsed: SavedReport[] = cached ? JSON.parse(cached) : [];
+      const pending: SavedReport[] = JSON.parse(localStorage.getItem('usb_pending_sync_reports') || '[]');
+      const combined = [...pending, ...(Array.isArray(parsed) ? parsed : [])];
+      const scopedCached = normalizeAndDedupeReports(
+        filterReportsByScope(combined, isAdmin, cleanOfficerId)
+      );
+      if (scopedCached.length > 0) {
+        lastKnownSavedReports = scopedCached;
+        onUpdate(scopedCached);
+      } else {
+        onUpdate([]);
       }
     } catch (e) {
       console.warn('Could not read cached reports:', e);
     }
+  }
+
+  if (scopeKey === 'NONE') {
+    return () => {};
   }
 
   const sub = { onUpdate, onError };
@@ -359,25 +411,33 @@ export function subscribeToSavedReports(
       const lastFullSyncAt = getLastSyncTime('usb_reports_full_sync_at');
       const lastDocTs = getLastSyncTime('usb_reports_last_ts');
 
-      const useDeltaQuery =
+      // Regular Officers: query ONLY their own reports by officerId (single-field index, zero cross-officer reads!)
+      // Admins: full team query (limit 90 on full sync every 3h, delta sync in between)
+      const useAdminDeltaQuery =
+        isAdmin &&
         hasCached &&
         lastDocTs > 0 &&
         now - lastFullSyncAt < REPORTS_FULL_SYNC_INTERVAL_MS;
 
       let qRef;
-      if (useDeltaQuery) {
-        // Delta sync: fetch only reports created/updated since last seen timestamp (-60s safety overlap)
+      if (!isAdmin) {
+        qRef = query(
+          collection(db, 'savedReports'),
+          where('officerId', '==', cleanOfficerId),
+          limit(60)
+        );
+      } else if (useAdminDeltaQuery) {
         qRef = query(
           collection(db, 'savedReports'),
           where('createdAt', '>=', lastDocTs - 60000),
           orderBy('createdAt', 'desc'),
-          limit(55)
+          limit(90)
         );
       } else {
         try {
-          qRef = query(collection(db, 'savedReports'), orderBy('timestamp', 'desc'), limit(55));
+          qRef = query(collection(db, 'savedReports'), orderBy('timestamp', 'desc'), limit(90));
         } catch {
-          qRef = query(collection(db, 'savedReports'), limit(55));
+          qRef = query(collection(db, 'savedReports'), limit(90));
         }
       }
 
@@ -412,21 +472,31 @@ export function subscribeToSavedReports(
             }
           });
 
-          // Merge delta results with cached reports, or replace on full sync
-          const combinedRaw = useDeltaQuery
+          // Merge pending local unsynced reports for this scope so offline saves never vanish
+          let pendingScoped: SavedReport[] = [];
+          try {
+            const pending: SavedReport[] = JSON.parse(localStorage.getItem('usb_pending_sync_reports') || '[]');
+            pendingScoped = filterReportsByScope(pending, isAdmin, cleanOfficerId);
+          } catch (_) {}
+
+          // Merge delta results with cached reports (for admin delta), or replace with scoped incoming
+          const combinedRaw = useAdminDeltaQuery
             ? [
+                ...pendingScoped,
                 ...incoming,
                 ...(lastKnownSavedReports || []).filter(
                   (existing) => !incoming.some((inc) => inc.id === existing.id)
                 )
               ]
-            : incoming;
+            : [...pendingScoped, ...incoming];
 
-          const reports = normalizeAndDedupeReports(combinedRaw);
+          const reports = normalizeAndDedupeReports(
+            filterReportsByScope(combinedRaw, isAdmin, cleanOfficerId)
+          );
           lastKnownSavedReports = reports;
 
           markSyncTime('usb_reports_synced_at');
-          if (!useDeltaQuery) {
+          if (!useAdminDeltaQuery) {
             markSyncTime('usb_reports_full_sync_at');
           }
           if (maxDocTs > 0) {
@@ -453,10 +523,11 @@ export function subscribeToSavedReports(
             console.warn('[Firestore Cache Mode] Daily read quota limit reached for savedReports; seamlessly serving from local cache.');
             try {
               const cached = localStorage.getItem('usb_reports');
-              if (cached) {
-                const parsed = JSON.parse(cached);
-                savedReportsSubscribers.forEach((s) => s.onUpdate(parsed));
-              }
+              const parsed: SavedReport[] = cached ? JSON.parse(cached) : [];
+              const scoped = normalizeAndDedupeReports(
+                filterReportsByScope(parsed, isAdmin, cleanOfficerId)
+              );
+              savedReportsSubscribers.forEach((s) => s.onUpdate(scoped));
             } catch (_) {}
             savedReportsSubscribers.forEach((s) => s.onError && s.onError(error));
             return;
@@ -476,7 +547,7 @@ export function subscribeToSavedReports(
     }
   };
 
-  // Cooldown guard: if user just reloaded within 90s and cache is populated, defer attaching
+  // Cooldown guard: if user just reloaded within 90s and cache is populated for this scope, defer attaching
   const lastSync = getLastSyncTime('usb_reports_synced_at');
   const elapsed = Date.now() - lastSync;
   if (lastKnownSavedReports && lastKnownSavedReports.length > 0 && elapsed >= 0 && elapsed < REPORTS_RELOAD_COOLDOWN_MS) {
