@@ -27,7 +27,9 @@ import {
   logUserActivityToFirestore,
   saveDailyAnalyticalSnapshotToFirestore,
   subscribeToOutstationAccess,
-  setOutstationAccessInFirestore
+  setOutstationAccessInFirestore,
+  getIsFirestoreQuotaExceeded,
+  subscribeToFirestoreQuotaStatus
 } from './lib/firebase';
 import { parseDateToIso, buildDailyAnalyticalSnapshot, buildOutstationAnalyticalSnapshot, cleanFlightNum } from './utils/analyticalSnapshotBuilder';
 import { isReportLocked, ADMIN_PIN, SUPER_ADMIN_PIN, TEN_MINUTES_MS } from './utils/reportLock';
@@ -149,6 +151,7 @@ export default function App() {
   });
 
   const [isLiveConnected, setIsLiveConnected] = useState<boolean>(true);
+  const [isQuotaExceeded, setIsQuotaExceeded] = useState<boolean>(() => getIsFirestoreQuotaExceeded());
 
   // Admin Notices State & Pop-up Modal
   const [notices, setNotices] = useState<AdminNotice[]>([]);
@@ -264,8 +267,23 @@ export default function App() {
     }).length;
   }, [savedReports, user?.station]);
 
-  // Subscribe to Firebase Firestore real-time updates for Saved Reports, Schedules, Notices & User Logs
+  // Track Firestore daily quota exhaustion globally
   useEffect(() => {
+    const unsubQuota = subscribeToFirestoreQuotaStatus((exceeded) => {
+      setIsQuotaExceeded(exceeded);
+      if (exceeded) {
+        setIsLiveConnected(false);
+      }
+    });
+    return () => unsubQuota();
+  }, []);
+
+  const isAuthenticated = Boolean(user);
+
+  // Subscribe to Firebase Firestore real-time updates for Saved Reports, Schedules & Notices (only when logged in)
+  useEffect(() => {
+    if (!isAuthenticated) return;
+
     const unsubReports = subscribeToSavedReports(
       (reports) => {
         const deletedIds = new Set(JSON.parse(localStorage.getItem('usb_deleted_report_ids') || '[]'));
@@ -311,21 +329,30 @@ export default function App() {
       }
     });
 
+    return () => {
+      unsubReports();
+      unsubSchedule();
+      unsubNotices();
+    };
+  }, [isAuthenticated]);
+
+  // Subscribe to User Activity Logs ONLY when Admin tab is active (saves 25-50 reads/session for every regular officer)
+  useEffect(() => {
+    if (!isAuthenticated || activeTab !== 'admin') return;
+
     const unsubLogs = subscribeToUserLogs((incomingLogs) => {
       setUserLogs(incomingLogs);
     });
 
     return () => {
-      unsubReports();
-      unsubSchedule();
-      unsubNotices();
       unsubLogs();
     };
-  }, []);
+  }, [isAuthenticated, activeTab]);
 
   // Automated 23:55 Daily Outstation Analytical Snapshot Auto-Save to Firestore (15-day retention)
   // Saves all outstation departure reports created till 23:55 every day, starting from today
   useEffect(() => {
+    if (!isAuthenticated) return;
     const checkAndAutoSaveOutstations = async () => {
       const todayIso = new Date().toISOString().slice(0, 10);
       const now = new Date();
@@ -375,7 +402,7 @@ export default function App() {
     checkAndAutoSaveOutstations();
     const interval = setInterval(checkAndAutoSaveOutstations, 60000);
     return () => clearInterval(interval);
-  }, []);
+  }, [isAuthenticated]);
 
   // Show Toast after login auto-reload
   useEffect(() => {
@@ -1208,6 +1235,8 @@ export default function App() {
             showToast={showToast}
             isOutstationRestricted={isOutstationRestricted}
             onToggleOutstationRestricted={handleToggleOutstationAccess}
+            isLiveConnected={isLiveConnected}
+            isQuotaExceeded={isQuotaExceeded}
           />
         )}
       </main>

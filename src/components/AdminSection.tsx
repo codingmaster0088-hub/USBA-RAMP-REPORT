@@ -47,6 +47,8 @@ interface AdminSectionProps {
   onDeleteReport?: (id: string) => void;
   isOutstationRestricted?: boolean;
   onToggleOutstationRestricted?: (restricted: boolean) => void;
+  isLiveConnected?: boolean;
+  isQuotaExceeded?: boolean;
 }
 
 export const AdminSection: React.FC<AdminSectionProps> = ({
@@ -62,7 +64,9 @@ export const AdminSection: React.FC<AdminSectionProps> = ({
   showToast,
   onDeleteReport,
   isOutstationRestricted = true,
-  onToggleOutstationRestricted
+  onToggleOutstationRestricted,
+  isLiveConnected = true,
+  isQuotaExceeded = false
 }) => {
   // Role-based Admin Authentication State
   // usba0088: Office Management / Admin (Only 1. NOTICE and 2. TIME ANALYTICAL)
@@ -1066,6 +1070,8 @@ export const AdminSection: React.FC<AdminSectionProps> = ({
           savedReports={savedReports}
           scheduleDate={scheduleDate}
           onClose={() => setActiveModal(null)}
+          isLiveConnected={isLiveConnected}
+          isQuotaExceeded={isQuotaExceeded}
         />
       )}
 

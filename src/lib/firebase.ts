@@ -22,6 +22,33 @@ export const db = config.firestoreDatabaseId
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 export const FIFTEEN_DAYS_MS = 15 * 24 * 60 * 60 * 1000; // Strict 15-Day rolling retention for database records
 
+// Track global Firestore quota exhaustion state so UI never falsely claims LIVE sync
+let firestoreQuotaExceeded = false;
+let quotaStatusListeners: Array<(exceeded: boolean) => void> = [];
+
+export function getIsFirestoreQuotaExceeded(): boolean {
+  return firestoreQuotaExceeded;
+}
+
+export function subscribeToFirestoreQuotaStatus(cb: (exceeded: boolean) => void): () => void {
+  quotaStatusListeners.push(cb);
+  cb(firestoreQuotaExceeded);
+  return () => {
+    quotaStatusListeners = quotaStatusListeners.filter((l) => l !== cb);
+  };
+}
+
+function setFirestoreQuotaExceeded(exceeded: boolean) {
+  if (firestoreQuotaExceeded !== exceeded) {
+    firestoreQuotaExceeded = exceeded;
+    quotaStatusListeners.forEach((cb) => {
+      try {
+        cb(exceeded);
+      } catch (_) {}
+    });
+  }
+}
+
 // Helper to detect if an error is a Firebase quota limit or rate-limit exhaustion
 export function isQuotaExceededError(err: any): boolean {
   if (!err) return false;
@@ -173,18 +200,20 @@ export function subscribeToSavedReports(
   // Flush any pending reports on connect
   flushPendingSyncReports().catch(() => {});
 
-  // 2. Query Firestore with limit(150) to preserve daily read quota
+  // 2. Query Firestore with limit(90) (~2 full days of flights) to preserve daily read quota
+  // Older 15-day records are stored in dailyAnalyticalSnapshots (1 doc per day)
   try {
     let qRef;
     try {
-      qRef = query(collection(db, 'savedReports'), orderBy('timestamp', 'desc'), limit(150));
+      qRef = query(collection(db, 'savedReports'), orderBy('timestamp', 'desc'), limit(90));
     } catch {
-      qRef = query(collection(db, 'savedReports'), limit(150));
+      qRef = query(collection(db, 'savedReports'), limit(90));
     }
 
     savedReportsUnsub = onSnapshot(
       qRef,
       (snapshot) => {
+        setFirestoreQuotaExceeded(false);
         const rawReports: SavedReport[] = [];
         const now = Date.now();
 
@@ -244,6 +273,7 @@ export function subscribeToSavedReports(
       },
       (error) => {
         if (isQuotaExceededError(error)) {
+          setFirestoreQuotaExceeded(true);
           console.warn('[Firestore Cache Mode] Daily read quota limit reached for savedReports; seamlessly serving from local cache.');
           try {
             const cached = localStorage.getItem('usb_reports');
@@ -252,6 +282,7 @@ export function subscribeToSavedReports(
               savedReportsSubscribers.forEach((s) => s.onUpdate(parsed));
             }
           } catch (_) {}
+          savedReportsSubscribers.forEach((s) => s.onError && s.onError(error));
           return;
         }
         console.warn('Issue listening to savedReports:', error?.message || error);
@@ -260,6 +291,7 @@ export function subscribeToSavedReports(
     );
   } catch (err) {
     if (isQuotaExceededError(err)) {
+      setFirestoreQuotaExceeded(true);
       console.warn('[Firestore Cache Mode] Quota reached on subscribeToSavedReports; serving from local cache.');
     } else {
       console.warn('Failed to subscribe to savedReports:', err);
@@ -377,7 +409,9 @@ export function subscribeToSchedule(
       },
       (error) => {
         if (isQuotaExceededError(error)) {
+          setFirestoreQuotaExceeded(true);
           console.warn('[Firestore Cache Mode] Daily read quota reached for schedule; serving from local cache.');
+          if (onError) onError(error);
           return;
         }
         console.warn('Issue listening to schedule:', error?.message || error);
@@ -386,6 +420,7 @@ export function subscribeToSchedule(
     );
   } catch (err) {
     if (isQuotaExceededError(err)) {
+      setFirestoreQuotaExceeded(true);
       console.warn('[Firestore Cache Mode] Quota reached on subscribeToSchedule; serving from local cache.');
     } else {
       console.warn('Failed to subscribe to schedule:', err);
@@ -446,7 +481,7 @@ export function subscribeToNotices(
   }
 
   try {
-    const q = query(collection(db, 'notices'), orderBy('timestamp', 'desc'), limit(25));
+    const q = query(collection(db, 'notices'), orderBy('timestamp', 'desc'), limit(10));
     return onSnapshot(
       q,
       (snapshot) => {
@@ -469,7 +504,9 @@ export function subscribeToNotices(
       },
       (error) => {
         if (isQuotaExceededError(error)) {
+          setFirestoreQuotaExceeded(true);
           console.warn('[Firestore Cache Mode] Daily read quota reached for notices; serving from local cache.');
+          if (onError) onError(error);
           return;
         }
         console.warn('Issue listening to notices:', error?.message || error);
@@ -478,6 +515,7 @@ export function subscribeToNotices(
     );
   } catch (err) {
     if (isQuotaExceededError(err)) {
+      setFirestoreQuotaExceeded(true);
       console.warn('[Firestore Cache Mode] Quota reached on subscribeToNotices; serving from local cache.');
     } else {
       console.warn('Failed to subscribe to notices:', err);
@@ -552,7 +590,7 @@ export function subscribeToUserLogs(
   }
 
   try {
-    const q = query(collection(db, 'userLogs'), orderBy('createdAt', 'desc'), limit(50));
+    const q = query(collection(db, 'userLogs'), orderBy('createdAt', 'desc'), limit(25));
     return onSnapshot(
       q,
       (snapshot) => {
@@ -581,7 +619,9 @@ export function subscribeToUserLogs(
       },
       (error) => {
         if (isQuotaExceededError(error)) {
+          setFirestoreQuotaExceeded(true);
           console.warn('[Firestore Cache Mode] Daily read quota reached for userLogs; serving from local cache.');
+          if (onError) onError(error);
           return;
         }
         console.warn('Issue listening to userLogs:', error?.message || error);
@@ -590,6 +630,7 @@ export function subscribeToUserLogs(
     );
   } catch (err) {
     if (isQuotaExceededError(err)) {
+      setFirestoreQuotaExceeded(true);
       console.warn('[Firestore Cache Mode] Quota reached on subscribeToUserLogs; serving from local cache.');
     } else {
       console.warn('Failed to subscribe to userLogs:', err);
@@ -754,6 +795,7 @@ export function subscribeToDailyAnalyticalSnapshots(
       },
       (error) => {
         if (isQuotaExceededError(error)) {
+          setFirestoreQuotaExceeded(true);
           console.warn('[Firestore Cache Mode] Daily read quota reached for dailyAnalyticalSnapshots; serving from local cache.');
           try {
             const cached = localStorage.getItem('usb_daily_snapshots');
@@ -762,6 +804,7 @@ export function subscribeToDailyAnalyticalSnapshots(
               dailySnapshotsSubscribers.forEach((s) => s.onUpdate(parsed));
             }
           } catch (_) {}
+          dailySnapshotsSubscribers.forEach((s) => s.onError && s.onError(error));
           return;
         }
         console.warn('Issue listening to dailyAnalyticalSnapshots:', error?.message || error);
@@ -770,6 +813,7 @@ export function subscribeToDailyAnalyticalSnapshots(
     );
   } catch (err) {
     if (isQuotaExceededError(err)) {
+      setFirestoreQuotaExceeded(true);
       console.warn('[Firestore Cache Mode] Quota reached on subscribeToDailyAnalyticalSnapshots; serving from local cache.');
     } else {
       console.warn('Failed to subscribe to dailyAnalyticalSnapshots:', err);

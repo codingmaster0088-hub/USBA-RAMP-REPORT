@@ -1,6 +1,8 @@
-import React, { useState, useMemo } from 'react';
-import { ScheduleFlight, SavedReport } from '../types';
+import React, { useState, useMemo, useEffect } from 'react';
+import { ScheduleFlight, SavedReport, DailyAnalyticalSnapshot } from '../types';
 import { parseDateToIso, formatIsoToDisplay, cleanFlightNum } from '../utils/analyticalSnapshotBuilder';
+import { subscribeToDailyAnalyticalSnapshots } from '../lib/firebase';
+import { verifiedFlightReports } from '../data/verifiedFlightReports';
 import {
   CheckCircle2,
   AlertTriangle,
@@ -14,7 +16,8 @@ import {
   Clock,
   ArrowRight,
   ShieldAlert,
-  FileCheck2
+  FileCheck2,
+  WifiOff
 } from 'lucide-react';
 
 interface CompleteFlightModalProps {
@@ -22,13 +25,17 @@ interface CompleteFlightModalProps {
   savedReports: SavedReport[];
   scheduleDate: string;
   onClose: () => void;
+  isLiveConnected?: boolean;
+  isQuotaExceeded?: boolean;
 }
 
 export const CompleteFlightModal: React.FC<CompleteFlightModalProps> = ({
   scheduleFlights,
   savedReports,
   scheduleDate,
-  onClose
+  onClose,
+  isLiveConnected = true,
+  isQuotaExceeded = false
 }) => {
   const [filterTab, setFilterTab] = useState<'ALL' | 'COMPLETED' | 'MISSING'>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -56,6 +63,49 @@ export const CompleteFlightModal: React.FC<CompleteFlightModalProps> = ({
 
   const isTodaySelected = selectedIsoDate === todayIso;
   const activeDateDisplay = formatIsoToDisplay(selectedIsoDate);
+
+  // Merge 15-day archived daily snapshots + verified reports so reconciliation works for past dates & cached snapshots
+  const [snapshots, setSnapshots] = useState<DailyAnalyticalSnapshot[]>([]);
+
+  useEffect(() => {
+    const unsub = subscribeToDailyAnalyticalSnapshots((list) => {
+      setSnapshots(list || []);
+    });
+    return () => unsub();
+  }, []);
+
+  const pooledReports = useMemo(() => {
+    const map = new Map<string, SavedReport>();
+    let deletedIds = new Set<string>();
+    try {
+      const stored = JSON.parse(localStorage.getItem('usb_deleted_report_ids') || '[]');
+      if (Array.isArray(stored)) deletedIds = new Set(stored);
+    } catch (_) {}
+
+    savedReports.forEach((r) => {
+      if (!deletedIds.has(r.id)) {
+        map.set(r.id, r);
+      }
+    });
+
+    snapshots.forEach((snap) => {
+      if (Array.isArray(snap.reportsSnapshot)) {
+        snap.reportsSnapshot.forEach((r) => {
+          if (!deletedIds.has(r.id) && !map.has(r.id)) {
+            map.set(r.id, r);
+          }
+        });
+      }
+    });
+
+    verifiedFlightReports.forEach((r) => {
+      if (!deletedIds.has(r.id) && !map.has(r.id)) {
+        map.set(r.id, r);
+      }
+    });
+
+    return Array.from(map.values());
+  }, [savedReports, snapshots]);
 
   // Filter only departure flights (isDeparture === true, or fallback to all flights if empty)
   const departureSchedule = scheduleFlights.filter((f) => f.isDeparture !== false);
@@ -112,8 +162,8 @@ export const CompleteFlightModal: React.FC<CompleteFlightModalProps> = ({
   const flightReconciliation = targetFlightsDeduplicated.map((sf) => {
     const targetCode = cleanFlightNum(sf.flightNum || sf.flightFull);
 
-    // Find latest matching saved report for the SELECTED DATE
-    const matchingReports = savedReports.filter((r) => {
+    // Find latest matching saved report for the SELECTED DATE across live + snapshot pool
+    const matchingReports = pooledReports.filter((r) => {
       const deptFlt = cleanFlightNum(r.formData?.deptFlt || '');
       const mainFlt = cleanFlightNum(r.flight || '');
       const arvFlt = cleanFlightNum(r.formData?.arvFlt || '');
@@ -230,7 +280,7 @@ export const CompleteFlightModal: React.FC<CompleteFlightModalProps> = ({
               />
             </div>
 
-            {!isTodaySelected ? (
+            {!isTodaySelected && (
               <button
                 type="button"
                 onClick={() => setSelectedIsoDate(todayIso)}
@@ -239,10 +289,30 @@ export const CompleteFlightModal: React.FC<CompleteFlightModalProps> = ({
               >
                 <span>📅</span> TODAY
               </button>
-            ) : (
-              <span className="text-[10px] font-bold text-emerald-400 font-mono hidden md:inline px-1">
-                ● LIVE
+            )}
+
+            {isQuotaExceeded ? (
+              <span
+                className="text-[10px] font-black px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/50 font-mono flex items-center gap-1"
+                title="Firestore daily free-tier read quota reached; showing local cache only"
+              >
+                <WifiOff className="w-3 h-3 text-amber-400" />
+                QUOTA CACHE
               </span>
+            ) : !isLiveConnected ? (
+              <span
+                className="text-[10px] font-black px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/50 font-mono flex items-center gap-1"
+                title="Offline or Firestore unavailable; showing local cache only"
+              >
+                <WifiOff className="w-3 h-3 text-rose-400" />
+                OFFLINE CACHE
+              </span>
+            ) : (
+              isTodaySelected && (
+                <span className="text-[10px] font-bold text-emerald-400 font-mono hidden md:inline px-1">
+                  ● LIVE
+                </span>
+              )
             )}
 
             <button
@@ -285,6 +355,20 @@ export const CompleteFlightModal: React.FC<CompleteFlightModalProps> = ({
               <span className="text-base font-black text-amber-300 font-mono">{completionRate}%</span>
             </div>
           </div>
+
+          {(isQuotaExceeded || (!isLiveConnected && completedCount === 0)) && (
+            <div className="px-3 py-2 rounded-xl bg-amber-950/60 border border-amber-500/50 text-amber-200 flex items-start gap-2.5 text-[11px] leading-snug">
+              <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <strong className="text-amber-300 uppercase font-mono">
+                  {isQuotaExceeded ? 'CLOUD DAILY READ QUOTA REACHED — CACHE MODE:' : 'CLOUD SYNC OFFLINE — LOCAL CACHE ONLY:'}
+                </strong>{' '}
+                {isQuotaExceeded
+                  ? 'Firestore free daily read limit (50,000 reads/day) was reached today. Reports generated by officers on other devices stay safely queued on those devices and will sync once the daily quota resets (or after upgrading to a Standard Firestore database).'
+                  : 'This browser is currently unable to reach Firestore live data and is displaying only locally cached reports.'}
+              </div>
+            </div>
+          )}
 
           {/* Filters & Search Row */}
           <div className="flex items-center justify-between flex-wrap gap-2">
