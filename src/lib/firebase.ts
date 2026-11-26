@@ -19,7 +19,7 @@ import {
 } from 'firebase/firestore';
 import { SavedReport, ScheduleFlight, AdminNotice, UserLog, DailyAnalyticalSnapshot } from '../types';
 import { nov26VerifiedReports } from '../data/nov26VerifiedReports';
-import { buildDailyAnalyticalSnapshot, cleanFlightNum } from '../utils/analyticalSnapshotBuilder';
+import { buildDailyAnalyticalSnapshot, cleanFlightNum, parseDateToIso } from '../utils/analyticalSnapshotBuilder';
 import config from '../../firebase-applet-config.json';
 
 const app = !getApps().length ? initializeApp(config) : getApp();
@@ -522,7 +522,9 @@ export function subscribeToSavedReports(
           });
 
           if (isAdmin && !snapshot.metadata.fromCache) {
-            crosscheckAndBackfillNov26ToFirestore().catch(() => {});
+            crosscheckAndBackfillNov26ToFirestore()
+              .then(() => syncLateNov26ReportsIntoSnapshotIfAny(reports))
+              .catch(() => {});
           }
         },
         (error) => {
@@ -1487,4 +1489,50 @@ export async function crosscheckAndBackfillNov26ToFirestore(): Promise<void> {
   } finally {
     nov26BackfillInProgress = false;
   }
+}
+
+// Zero-read helper: if an officer's queued 26 NOV 26 report (e.g. BS-147) syncs later after backfill ran,
+// automatically merge it into SNAPSHOT_2026-11-26_DAC so the backend snapshot upgrades from 41 to 42.
+async function syncLateNov26ReportsIntoSnapshotIfAny(liveAdminReports: SavedReport[]): Promise<void> {
+  try {
+    if (localStorage.getItem(NOV26_BACKFILL_DONE_KEY) !== 'true') return;
+    const nov26Live = liveAdminReports.filter((r) => {
+      const iso = parseDateToIso(r.formData?.date || r.date || '');
+      if (iso !== '2026-11-26') return false;
+      const route = (r.formData?.deptRoute || r.route || '').toUpperCase().trim();
+      return !(route.endsWith('-DAC') && !route.startsWith('DAC-'));
+    });
+    if (nov26Live.length === 0) return;
+
+    const cachedSnaps: DailyAnalyticalSnapshot[] = JSON.parse(localStorage.getItem('usb_daily_snapshots') || '[]');
+    const existingSnap = cachedSnaps.find((s) => s.id === 'SNAPSHOT_2026-11-26_DAC');
+    if (!existingSnap || !Array.isArray(existingSnap.reportsSnapshot)) return;
+
+    const snapCodes = new Set(
+      existingSnap.reportsSnapshot.map((r) => cleanFlightNum(r.formData?.deptFlt || r.flight || r.formData?.arvFlt || ''))
+    );
+
+    const hasNewFlight = nov26Live.some((r) => {
+      const code = cleanFlightNum(r.formData?.deptFlt || r.flight || r.formData?.arvFlt || '');
+      return code && !snapCodes.has(code);
+    });
+
+    if (!hasNewFlight) return;
+
+    const mergedByCode = new Map<string, SavedReport>();
+    existingSnap.reportsSnapshot.forEach((r) => {
+      const code = cleanFlightNum(r.formData?.deptFlt || r.flight || r.formData?.arvFlt || '');
+      if (code) mergedByCode.set(code, r);
+    });
+    nov26Live.forEach((r) => {
+      const code = cleanFlightNum(r.formData?.deptFlt || r.flight || r.formData?.arvFlt || '');
+      if (code) mergedByCode.set(code, r);
+    });
+
+    const updatedSnap = buildDailyAnalyticalSnapshot(Array.from(mergedByCode.values()), '2026-11-26', 'DAC', {
+      name: 'ADMIN_BACKFILL_26NOV',
+      id: '0088'
+    });
+    await saveDailyAnalyticalSnapshotToFirestore(updatedSnap);
+  } catch (_) {}
 }
