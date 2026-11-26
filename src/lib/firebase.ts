@@ -301,6 +301,7 @@ let savedReportsSubscribers: Array<{
 }> = [];
 let savedReportsUnsub: (() => void) | null = null;
 let savedReportsDelayTimer: ReturnType<typeof setTimeout> | null = null;
+let savedReportsRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
 let lastKnownSavedReports: SavedReport[] | null = null;
 let activeSavedReportsScopeKey: string | null = null;
 
@@ -330,6 +331,10 @@ export function subscribeToSavedReports(
     if (savedReportsDelayTimer) {
       clearTimeout(savedReportsDelayTimer);
       savedReportsDelayTimer = null;
+    }
+    if (savedReportsRecoveryTimer) {
+      clearTimeout(savedReportsRecoveryTimer);
+      savedReportsRecoveryTimer = null;
     }
     if (savedReportsUnsub) {
       savedReportsUnsub();
@@ -388,6 +393,10 @@ export function subscribeToSavedReports(
           clearTimeout(savedReportsDelayTimer);
           savedReportsDelayTimer = null;
         }
+        if (savedReportsRecoveryTimer) {
+          clearTimeout(savedReportsRecoveryTimer);
+          savedReportsRecoveryTimer = null;
+        }
         if (savedReportsUnsub) {
           savedReportsUnsub();
           savedReportsUnsub = null;
@@ -401,6 +410,10 @@ export function subscribeToSavedReports(
 
   const attachSavedReportsListener = () => {
     savedReportsDelayTimer = null;
+    if (savedReportsRecoveryTimer) {
+      clearTimeout(savedReportsRecoveryTimer);
+      savedReportsRecoveryTimer = null;
+    }
     if (savedReportsSubscribers.length === 0) return;
 
     // Enforce per-device daily read cap so runaway/kiosk tabs stay in cache mode
@@ -531,6 +544,18 @@ export function subscribeToSavedReports(
           if (isQuotaExceededError(error)) {
             setFirestoreQuotaExceeded(true);
             console.warn('[Firestore Cache Mode] Daily read quota limit reached for savedReports; seamlessly serving from local cache.');
+            if (savedReportsUnsub) {
+              try { savedReportsUnsub(); } catch (_) {}
+              savedReportsUnsub = null;
+            }
+            if (!savedReportsRecoveryTimer && savedReportsSubscribers.length > 0) {
+              savedReportsRecoveryTimer = setTimeout(() => {
+                savedReportsRecoveryTimer = null;
+                if (savedReportsSubscribers.length === 0) return;
+                flushPendingSyncReports().catch(() => {});
+                attachSavedReportsListener();
+              }, 3 * 60 * 1000);
+            }
             try {
               const cached = localStorage.getItem('usb_reports');
               const parsed: SavedReport[] = cached ? JSON.parse(cached) : [];
@@ -572,6 +597,10 @@ export function subscribeToSavedReports(
       if (savedReportsDelayTimer) {
         clearTimeout(savedReportsDelayTimer);
         savedReportsDelayTimer = null;
+      }
+      if (savedReportsRecoveryTimer) {
+        clearTimeout(savedReportsRecoveryTimer);
+        savedReportsRecoveryTimer = null;
       }
       if (savedReportsUnsub) {
         savedReportsUnsub();
