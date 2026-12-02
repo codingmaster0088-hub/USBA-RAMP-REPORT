@@ -4,7 +4,8 @@ import { captureHtml2CanvasSafe } from '../utils/html2canvasHelper';
 import {
   saveDailyAnalyticalSnapshotToFirestore,
   subscribeToDailyAnalyticalSnapshots,
-  deleteReportFromFirestore
+  deleteReportFromFirestore,
+  fetchReportsForDateFromFirestore
 } from '../lib/firebase';
 import { parseDateToIso, formatIsoToDisplay, cleanFlightNum } from '../utils/analyticalSnapshotBuilder';
 import { verifiedFlightReports } from '../data/verifiedFlightReports';
@@ -138,12 +139,35 @@ export const TimeAnalyticalModal: React.FC<TimeAnalyticalModalProps> = ({
     return () => unsub();
   }, []);
 
-  // Check if an archived snapshot exists in backend for the active date
+  // Match all relevant non-outstation backend snapshots for the selected date
+  const matchingDateSnapshots = useMemo(() => {
+    const activeStn = (station || 'DAC').toUpperCase();
+    return snapshots.filter((s) => {
+      const isDateMatch = s.dateIso === selectedIsoDate || s.dateDisplay === activeDateDisplay;
+      if (!isDateMatch) return false;
+      const snapStn = (s.station || '').toUpperCase();
+      const isOutstationDoc = snapStn === 'OUTSTATION' || s.id.toUpperCase().includes('OUTSTATION');
+      if (isOutstationDoc && activeStn === 'DAC') return false;
+      return true;
+    });
+  }, [snapshots, selectedIsoDate, activeDateDisplay, station]);
+
+  // Check if a populated archived snapshot exists in backend for the active date
   const activeBackendSnapshot = useMemo(() => {
-    return snapshots.find(
-      (s) => s.dateIso === selectedIsoDate || s.dateDisplay === activeDateDisplay
+    if (matchingDateSnapshots.length === 0) return undefined;
+    const activeStn = (station || 'DAC').toUpperCase();
+    return (
+      matchingDateSnapshots.find(
+        (s) => (s.station || '').toUpperCase() === activeStn && (s.reportsSnapshot?.length || 0) > 0
+      ) ||
+      matchingDateSnapshots.find((s) => (s.reportsSnapshot?.length || 0) > 0) ||
+      matchingDateSnapshots[0]
     );
-  }, [snapshots, selectedIsoDate, activeDateDisplay]);
+  }, [matchingDateSnapshots, station]);
+
+  // On-demand fallback reports fetched once per empty/incomplete date from savedReports
+  const [onDemandReportsByDate, setOnDemandReportsByDate] = useState<Record<string, SavedReport[]>>({});
+  const attemptedDateFetchRef = useRef<Set<string>>(new Set());
 
   // Compute oldest archived date and range string
   const backendArchiveRange = useMemo(() => {
@@ -193,8 +217,19 @@ export const TimeAnalyticalModal: React.FC<TimeAnalyticalModalProps> = ({
       }
     });
 
+    // 4. On-demand date-fetched reports (if any empty/older date was queried)
+    (Object.values(onDemandReportsByDate) as SavedReport[][]).forEach((list) => {
+      if (Array.isArray(list)) {
+        list.forEach((r) => {
+          if (!map.has(r.id)) {
+            map.set(r.id, r);
+          }
+        });
+      }
+    });
+
     return Array.from(map.values());
-  }, [savedReports, snapshots]);
+  }, [savedReports, snapshots, onDemandReportsByDate]);
 
   // When searchQuery is entered, find all matching reports across previous days and today
   const searchMatchedReports = useMemo(() => {
@@ -685,8 +720,34 @@ export const TimeAnalyticalModal: React.FC<TimeAnalyticalModalProps> = ({
       }
     });
 
-    // 2. Add reports from backend snapshot if not already present
-    (activeBackendSnapshot?.reportsSnapshot || []).forEach((r) => {
+    // 2. Add reports from all matching backend snapshots for this date if not already present
+    matchingDateSnapshots.forEach((snap) => {
+      (snap.reportsSnapshot || []).forEach((r) => {
+        if (is03SepViewing && isBs307Flight(r)) return;
+        if (isFlightDeleted(r)) return;
+        if (isInboundFlight(r)) return;
+        if (!isReportMatchingSelectedDate(r, selectedIsoDate)) return;
+
+        const deptFlt = cleanFlightNum(r.formData?.deptFlt || '');
+        const mainFlt = cleanFlightNum(r.flight || '');
+        const arvFlt = cleanFlightNum(r.formData?.arvFlt || '');
+        const fltClean = deptFlt || mainFlt || arvFlt;
+
+        const route = `${r.formData?.deptRoute || ''} ${r.route || ''}`.toUpperCase().trim();
+        const bay = (r.formData?.bay || '').toUpperCase().trim();
+        const std = (r.formData?.std || '').trim();
+
+        const fltKey = fltClean ? `BS-${fltClean}` : (r.id || `${route}_${bay}_${std}`);
+        if (!fltKey || fltKey === 'BS-') return;
+
+        if (!map.has(fltKey)) {
+          map.set(fltKey, r);
+        }
+      });
+    });
+
+    // 3. Add on-demand Firestore reports for this date if any were fetched
+    (onDemandReportsByDate[selectedIsoDate] || []).forEach((r) => {
       if (is03SepViewing && isBs307Flight(r)) return;
       if (isFlightDeleted(r)) return;
       if (isInboundFlight(r)) return;
@@ -709,7 +770,7 @@ export const TimeAnalyticalModal: React.FC<TimeAnalyticalModalProps> = ({
       }
     });
 
-    // 3. Add verified historical reports (including 24 AUG BS-309 and BS-349, 24 SEP BS-187 and BS-121, 26 NOV reports) if not already present
+    // 4. Add verified historical reports (including 24 AUG BS-309 and BS-349, 24 SEP BS-187 and BS-121, 26 NOV reports) if not already present
     verifiedFlightReports.forEach((r) => {
       if (is03SepViewing && isBs307Flight(r)) return;
       if (isFlightDeleted(r)) return;
@@ -734,7 +795,30 @@ export const TimeAnalyticalModal: React.FC<TimeAnalyticalModalProps> = ({
     });
 
     return Array.from(map.values()).filter((r) => !isFlightDeleted(r));
-  }, [savedReports, activeBackendSnapshot, selectedIsoDate, deletedFlightIds, deletedFlightNumbers]);
+  }, [savedReports, matchingDateSnapshots, onDemandReportsByDate, selectedIsoDate, deletedFlightIds, deletedFlightNumbers, station]);
+
+  // On-demand Firestore fallback: if selected date shows 0 flights (e.g. snapshot missing/0), fetch once from savedReports
+  useEffect(() => {
+    if (!selectedIsoDate || !activeDateDisplay) return;
+    if (dedupedDateReports.length > 0) return;
+    if (attemptedDateFetchRef.current.has(selectedIsoDate)) return;
+
+    attemptedDateFetchRef.current.add(selectedIsoDate);
+    let cancelled = false;
+    fetchReportsForDateFromFirestore(activeDateDisplay)
+      .then((fetched) => {
+        if (cancelled || !fetched || fetched.length === 0) return;
+        setOnDemandReportsByDate((prev) => ({
+          ...prev,
+          [selectedIsoDate]: fetched
+        }));
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedIsoDate, activeDateDisplay, dedupedDateReports.length]);
 
   // If today currently has 0 flights, automatically switch to the most recent date with saved flights (e.g. 23 Oct)
   useEffect(() => {
@@ -963,6 +1047,18 @@ export const TimeAnalyticalModal: React.FC<TimeAnalyticalModalProps> = ({
 
       // Extract deduplicated merged reports matching selected date (live + snapshot + verified)
       const dateReports = dedupedDateReports;
+      if (dateReports.length === 0) {
+        if (showModal) {
+          showToast('No Flights to Archive', `No turnaround reports found for ${activeDateDisplay}`, 'info');
+        }
+        return;
+      }
+
+      // Guard against accidentally overwriting a fuller existing backend snapshot with partial data
+      const existingSnapCount = activeBackendSnapshot?.reportsSnapshot?.length || 0;
+      if (existingSnapCount > dateReports.length && deletedFlightNumbers.size === 0) {
+        return;
+      }
 
       const snapshotPayload: DailyAnalyticalSnapshot = {
         id: `SNAPSHOT_${selectedIsoDate}_${station || 'ALL'}`,

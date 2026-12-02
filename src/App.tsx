@@ -423,16 +423,18 @@ export default function App() {
         }
       }
 
-      // 2. Strict 23:55 automated daily snapshot archive for 15-day retention
+      // 2. Strict 23:55 automated daily snapshot archive for 15-day retention (only if outstation flights exist)
       if (is2355OrLater && !localStorage.getItem(autoSaveKey)) {
         try {
           const snapshot = buildOutstationAnalyticalSnapshot(currentReports, todayIso, {
             name: 'Automated Daily System (23:55)',
             id: 'SYSTEM_2355'
           });
-          await saveDailyAnalyticalSnapshotToFirestore(snapshot);
-          localStorage.setItem(autoSaveKey, 'true');
-          console.log(`[Auto 23:55] Outstation reports saved automatically to database for 15 days retention: ${todayIso}`);
+          if (currentReports.length > 0 && snapshot.totalReportsCount > 0) {
+            await saveDailyAnalyticalSnapshotToFirestore(snapshot);
+            localStorage.setItem(autoSaveKey, 'true');
+            console.log(`[Auto 23:55] Outstation reports saved automatically to database for 15 days retention: ${todayIso}`);
+          }
         } catch (e) {
           console.error('[Auto 23:55] Failed to save outstation daily snapshot:', e);
         }

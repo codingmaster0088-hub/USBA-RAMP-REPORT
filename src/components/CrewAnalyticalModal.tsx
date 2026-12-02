@@ -640,12 +640,24 @@ export const CrewAnalyticalModal: React.FC<CrewAnalyticalModalProps> = ({
     return `REPORT : ${startDot} TO ${endDot}`;
   }, [availableDates, todayIso]);
 
-  // Check if an archived snapshot exists in backend for the active date
+  // Check if a populated archived snapshot exists in backend for the active date (ignore OUTSTATION docs on DAC)
   const activeBackendSnapshot = useMemo(() => {
-    return snapshots.find(
-      (s) => s.dateIso === activeIsoDate || s.dateDisplay === activeDateDisplay
+    const activeStn = (station || 'DAC').toUpperCase();
+    const candidates = snapshots.filter((s) => {
+      const dateMatch = s.dateIso === activeIsoDate || s.dateDisplay === activeDateDisplay;
+      if (!dateMatch) return false;
+      const snapStn = (s.station || '').toUpperCase();
+      const isOutstationDoc = snapStn === 'OUTSTATION' || s.id.toUpperCase().includes('OUTSTATION');
+      if (isOutstationDoc && activeStn === 'DAC') return false;
+      return true;
+    });
+    if (candidates.length === 0) return undefined;
+    return (
+      candidates.find((s) => (s.station || '').toUpperCase() === activeStn && (s.reportsSnapshot?.length || 0) > 0) ||
+      candidates.find((s) => (s.reportsSnapshot?.length || 0) > 0) ||
+      candidates[0]
     );
-  }, [snapshots, activeIsoDate, activeDateDisplay]);
+  }, [snapshots, activeIsoDate, activeDateDisplay, station]);
 
   // Save Full Day Crew Analytical Snapshot to Backend Firestore with 30-day retention
   const handleSaveToBackend = async (showModal = true) => {
@@ -654,11 +666,32 @@ export const CrewAnalyticalModal: React.FC<CrewAnalyticalModalProps> = ({
       const expiresDateObj = new Date(expiresAt);
       const expiresDateStr = `${String(expiresDateObj.getDate()).padStart(2, '0')} ${expiresDateObj.toLocaleString('en-US', { month: 'short' }).toUpperCase()} ${expiresDateObj.getFullYear()}`;
 
-      // Extract raw reports matching active date
-      const dateReports = savedReports.filter((r) => {
-        const dIso = parseDateToIso(r.date || r.formData?.date);
-        return dIso === activeIsoDate;
-      });
+      // Merge reports matching active date across verified, snapshot, and live savedReports
+      const activeStn = (station || 'DAC').toUpperCase();
+      const mergedByFlt = new Map<string, SavedReport>();
+      const addIfDateMatch = (r: SavedReport) => {
+        if (parseDateToIso(r.date || r.formData?.date) !== activeIsoDate) return;
+        const route = (r.formData?.deptRoute || r.route || '').toUpperCase().trim();
+        if (activeStn === 'DAC' && route.endsWith('-DAC') && !route.startsWith('DAC-')) return;
+        const flt = (r.flight || r.formData?.deptFlt || '').replace(/\D/g, '');
+        if (flt) mergedByFlt.set(`BS-${flt}`, r);
+      };
+      verifiedFlightReports.forEach(addIfDateMatch);
+      (activeBackendSnapshot?.reportsSnapshot || []).forEach(addIfDateMatch);
+      savedReports.forEach(addIfDateMatch);
+
+      const dateReports = Array.from(mergedByFlt.values());
+      if (dateReports.length === 0) {
+        if (showModal) {
+          showToast('No Flights to Archive', `No crew reports found for ${activeDateDisplay}`, 'info');
+        }
+        return;
+      }
+
+      const existingSnapCount = activeBackendSnapshot?.reportsSnapshot?.length || 0;
+      if (existingSnapCount > dateReports.length) {
+        return;
+      }
 
       const snapshotPayload: DailyAnalyticalSnapshot = {
         id: `SNAPSHOT_${activeIsoDate}_${station || 'ALL'}`,

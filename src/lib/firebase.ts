@@ -1182,9 +1182,9 @@ export function subscribeToDailyAnalyticalSnapshots(
     try {
       let qRef;
       try {
-        qRef = query(collection(db, 'dailyAnalyticalSnapshots'), orderBy('dateIso', 'desc'), limit(18));
+        qRef = query(collection(db, 'dailyAnalyticalSnapshots'), orderBy('dateIso', 'desc'), limit(45));
       } catch {
-        qRef = query(collection(db, 'dailyAnalyticalSnapshots'), limit(18));
+        qRef = query(collection(db, 'dailyAnalyticalSnapshots'), limit(45));
       }
 
       let isFirst = true;
@@ -1564,4 +1564,44 @@ async function syncLateNov26ReportsIntoSnapshotIfAny(liveAdminReports: SavedRepo
     });
     await saveDailyAnalyticalSnapshotToFirestore(updatedSnap);
   } catch (_) {}
+}
+
+// On-demand, session-cached single-date fetch from savedReports (only used by Admin Analytics
+// if a past date's snapshot is empty/incomplete so zero extra reads occur during normal browsing).
+const dateReportsSessionCache = new Map<string, SavedReport[]>();
+
+export async function fetchReportsForDateFromFirestore(dateDisplay: string): Promise<SavedReport[]> {
+  const cleanDate = (dateDisplay || '').trim().toUpperCase();
+  if (!cleanDate) return [];
+  if (dateReportsSessionCache.has(cleanDate)) {
+    return dateReportsSessionCache.get(cleanDate) || [];
+  }
+  if (isDailyDeviceBudgetReached() || firestoreQuotaExceeded) {
+    return [];
+  }
+
+  try {
+    const qRef = query(
+      collection(db, 'savedReports'),
+      where('date', '==', cleanDate)
+    );
+    const snap = await getDocsFromServer(qRef);
+    recordDeviceReads(snap.size || 1);
+
+    const list: SavedReport[] = [];
+    snap.forEach((docSnap) => {
+      const raw = docSnap.data();
+      if (!raw) return;
+      list.push({ ...raw, id: raw.id || docSnap.id } as SavedReport);
+    });
+    const deduped = normalizeAndDedupeReports(list);
+    dateReportsSessionCache.set(cleanDate, deduped);
+    return deduped;
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      setFirestoreQuotaExceeded(true);
+    }
+    console.warn(`[Firestore Date Fetch] Could not fetch reports for ${cleanDate}:`, err);
+    return [];
+  }
 }
