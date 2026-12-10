@@ -790,10 +790,16 @@ export const ReportForm: React.FC<ReportFormProps> = ({
       }
     }
 
+    const formattedAc = formData.ac ? formatAircraftReg(formData.ac) : '';
+    const normalizedFormData = formattedAc && formattedAc !== formData.ac ? { ...formData, ac: formattedAc } : formData;
+    if (normalizedFormData !== formData) {
+      setFormData(normalizedFormData);
+    }
+
     // CRITICAL: If flight number or date has changed while building/editing from an existing report,
     // or if the report is locked (>10 mins), NEVER pass reportToEdit.id so the previous flight is NEVER overwritten!
     const effectiveExistingId = (isBuildingSeparateFlight || isConvertedToNewReport || isLockedReport) ? undefined : reportToEdit?.id;
-    onSaveReport(formData, resolvedType, flightMode, effectiveExistingId, false);
+    onSaveReport(normalizedFormData, resolvedType, flightMode, effectiveExistingId, false);
   };
 
   const handleDownloadAttempt = () => {
@@ -822,10 +828,15 @@ export const ReportForm: React.FC<ReportFormProps> = ({
         resolvedType = 'INTERNATIONAL';
       }
     }
+    const formattedAc = formData.ac ? formatAircraftReg(formData.ac) : '';
+    const normalizedFormData = formattedAc && formattedAc !== formData.ac ? { ...formData, ac: formattedAc } : formData;
+    if (normalizedFormData !== formData) {
+      setFormData(normalizedFormData);
+    }
     // Automatically save report with modified data when download is clicked
     const effectiveExistingId = (isBuildingSeparateFlight || isConvertedToNewReport || isLockedReport) ? undefined : reportToEdit?.id;
-    onSaveReport(formData, resolvedType, flightMode, effectiveExistingId, true);
-    onDownloadJPG(formData, resolvedType, flightMode);
+    onSaveReport(normalizedFormData, resolvedType, flightMode, effectiveExistingId, true);
+    onDownloadJPG(normalizedFormData, resolvedType, flightMode);
   };
 
   // Validate milestone pairs on Blur (option B: immediate feedback upon leaving input)
@@ -1530,7 +1541,7 @@ export const ReportForm: React.FC<ReportFormProps> = ({
             value={formData.ac}
             onChange={(e) => handleChange('ac', e.target.value)}
             onBlur={handleRegBlur}
-            placeholder="e.g. AKO (Formats to S2-AKO, SXA -> HS-SXA, BBG -> PK-BBG)"
+            placeholder="e.g. AKO (S2-AKO), SXA -> HS-SXA, BBG -> PK-BBG, SPR -> TC-SPR, SPH -> TC-SPH"
             className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-amber-300 font-mono font-extrabold focus:border-amber-400 outline-none"
           />
         </div>

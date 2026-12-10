@@ -187,8 +187,10 @@ export function formatAircraftReg(input: string): string {
   if (val.includes('BBG')) return 'PK-BBG';
   if (val.includes('BBH')) return 'PK-BBH';
   if (val.includes('SAU')) return '9H-SAU';
+  if (val.includes('SPR')) return 'TC-SPR';
+  if (val.includes('SPH')) return 'TC-SPH';
 
-  const clean = val.replace(/^(S2|HS|PK|9H)[-\s]?/i, '');
+  const clean = val.replace(/^(S2|HS|PK|9H|TC)[-\s]?/i, '');
   return `S2-${clean}`;
 }
 

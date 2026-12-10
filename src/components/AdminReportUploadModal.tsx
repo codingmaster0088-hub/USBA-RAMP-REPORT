@@ -304,7 +304,7 @@ export const AdminReportUploadModal: React.FC<AdminReportUploadModalProps> = ({
       }
       const fnDate = fnUpper.match(/(\d{1,2}\s+(?:JAN(?:UARY)?|FEB(?:RUARY)?|MAR(?:CH)?|APR(?:IL)?|MAY|JUN(?:E)?|JUL(?:Y)?|AUG(?:UST)?|SEP(?:T|TEMBER)?|OCT(?:OBER)?|NOV(?:EMBER)?|DEC(?:EMBER)?)\s+\d{2,4})/i);
       if (fnDate) newForm.date = fnDate[1];
-      const fnAc = fnUpper.match(/(S2-[A-Z0-9]{3}|HS-[A-Z0-9]{3})/i);
+      const fnAc = fnUpper.match(/(S2-[A-Z0-9]{3}|HS-[A-Z0-9]{3}|PK-[A-Z0-9]{3}|9H-[A-Z0-9]{3}|TC-[A-Z0-9]{3})/i);
       if (fnAc) newForm.ac = fnAc[1];
     }
 
@@ -340,15 +340,15 @@ export const AdminReportUploadModal: React.FC<AdminReportUploadModalProps> = ({
       newForm.date = normalizedDate;
     }
 
-    // A/C Registration: e.g. S2-AKP, S2-AFP, S2-AJH
-    const acMatch = upperFull.match(/(S2-[A-Z0-9]{3}|HS-[A-Z0-9]{3}|PK-[A-Z0-9]{3})/i);
+    // A/C Registration: e.g. S2-AKP, S2-AFP, S2-AJH, TC-SPR, TC-SPH
+    const acMatch = upperFull.match(/(S2-[A-Z0-9]{3}|HS-[A-Z0-9]{3}|PK-[A-Z0-9]{3}|9H-[A-Z0-9]{3}|TC-[A-Z0-9]{3})/i);
     if (acMatch) {
       newForm.ac = acMatch[1].toUpperCase();
     }
 
     // Bay No: Robust multi-pattern extraction (never capturing 'DEPARTURE', 'INFORMATION', or 'NO')
     // Strategy A: Directly following aircraft registration on the data line (e.g., '22 SEPT 26 S2-AFP C-24')
-    const bayAfterReg = upperFull.match(/(?:S2-[A-Z0-9]{3}|HS-[A-Z0-9]{3}|PK-[A-Z0-9]{3})\s+([A-Z]-\d{1,2}|[A-Z]\d{1,2}[A-Z]?|\d{1,2})\b/);
+    const bayAfterReg = upperFull.match(/(?:S2-[A-Z0-9]{3}|HS-[A-Z0-9]{3}|PK-[A-Z0-9]{3}|9H-[A-Z0-9]{3}|TC-[A-Z0-9]{3})\s+([A-Z]-\d{1,2}|[A-Z]\d{1,2}[A-Z]?|\d{1,2})\b/);
     if (bayAfterReg) {
       newForm.bay = bayAfterReg[1];
     }
