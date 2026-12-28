@@ -1541,7 +1541,7 @@ export const ReportForm: React.FC<ReportFormProps> = ({
             value={formData.ac}
             onChange={(e) => handleChange('ac', e.target.value)}
             onBlur={handleRegBlur}
-            placeholder="e.g. AKO (S2-AKO), SXA -> HS-SXA, BBG -> PK-BBG, SPR -> TC-SPR, SPH -> TC-SPH"
+            placeholder="e.g. AKO (S2-AKO), SXA -> HS-SXA, BBG -> PK-BBG, SPR -> TC-SPR, SPH -> TC-SPH, SWD -> 9H-SWD, SWE -> 9H-SWE"
             className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-amber-300 font-mono font-extrabold focus:border-amber-400 outline-none"
           />
         </div>
