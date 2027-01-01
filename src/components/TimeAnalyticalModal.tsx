@@ -517,7 +517,7 @@ export const TimeAnalyticalModal: React.FC<TimeAnalyticalModalProps> = ({
     }
 
     const routeText = `${r.formData?.deptRoute || ''} ${r.formData?.arvRoute || ''} ${r.route || ''}`.toUpperCase();
-    const intlStationRegex = /\b(DXB|SHJ|AUH|RUH|JED|MED|MLE|BKK|DMK|MCT|DOH|CCU|MAA|DEL|BOM|CAN|SIN|KUL|PKX|KMG|NRT|ICN|LHR)\b/;
+    const intlStationRegex = /\b(DXB|SHJ|AUH|RUH|JED|MED|MLE|BKK|DMK|MCT|DOH|CCU|MAA|DEL|BOM|CAN|SIN|KUL|PEN|JHB|PKX|KMG|NRT|ICN|LHR)\b/;
     if (intlStationRegex.test(routeText)) {
       return false;
     }

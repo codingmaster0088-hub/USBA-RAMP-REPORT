@@ -53,7 +53,7 @@ export function parseFLSTData(rawText: string): { flights: ScheduleFlight[]; dat
     // 3. Sector / Station
     let sector = 'CGP';
     // Look for airport IATA pairs like DAC CGP or standalone codes
-    const stationMatches = line.match(/\b(DAC|CGP|SPD|CXB|ZYL|JSR|RJH|BZL|KTM|SIN|BKK|KUL|DOH|DXB|MCT|CAN|CCU|JED|RUH|MAA)\b/gi);
+    const stationMatches = line.match(/\b(DAC|CGP|SPD|CXB|ZYL|JSR|RJH|BZL|KTM|SIN|BKK|KUL|PEN|JHB|DOH|DXB|MCT|CAN|CCU|JED|RUH|MAA)\b/gi);
     if (stationMatches && stationMatches.length > 0) {
       if (stationMatches.length >= 2) {
         // Take the second station or the non-DAC one

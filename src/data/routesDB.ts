@@ -42,7 +42,11 @@ export const routesDB: Record<string, number[]> = {
   'DAC-SIN': [307, 309],
   'SIN-DAC': [308, 310],
   'DAC-KUL': [315, 317, 319],
-  'KUL-DAC': [316, 318, 320]
+  'KUL-DAC': [316, 318, 320],
+  'DAC-PEN': [391, 393],
+  'PEN-DAC': [392, 394],
+  'DAC-JHB': [329, 331],
+  'JHB-DAC': [330, 332]
 };
 
 export const stationList: { code: StationCode; name: string; city: string }[] = [
